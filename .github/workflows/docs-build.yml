@@ -19,9 +19,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install docs dependencies (Gallery-compatible set)
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[docs]"
+        run: >-
+          python -m pip install --only-binary :all: --require-hashes
+          -r .github/misc/requirements/docs.txt
       - name: Build Sphinx docs strictly
         run: python docs/build.py --clean
       - name: Validate Gallery and API contracts

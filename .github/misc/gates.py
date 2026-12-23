@@ -57,6 +57,7 @@ DEMO_PKG_C_API = "src/demo_pkg/_native/c/api.c"
 DEMO_PKG_STUB = "src/demo_pkg/_native/_native_c.pyi"
 TOOL_PY = "tool.py"
 WEB_PORT = 8501
+WEB_REQUIREMENTS_LOCK = ".github/project/requirements-web.txt"
 
 PYTHON_DIRS = ("src", "tests", MISC_DIR)
 ROOT_ALLOWED_FILES = {
@@ -67,6 +68,7 @@ ROOT_ALLOWED_FILES = {
     ".gitignore",
     ".editorconfig",
     "CHANGELOG.md",
+    "pylock.toml",
 }
 ROOT_ALLOWED_DIRS = {GITHUB_DIR, "src", "tests", "docs", ".vscode", ".devcontainer", ".agents", ".claude", ".codex"}
 
@@ -2092,39 +2094,65 @@ def _min_python_version(requires_python: str) -> str:
 
 
 def _render_web_dockerfile(config: dict[str, Any], source: Path, template: Path) -> str:
-    source_rel = source.relative_to(ROOT).as_posix()
-    command = [
-        "streamlit",
-        "run",
-        source_rel,
-        f"--server.port={WEB_PORT}",
-        "--server.address=0.0.0.0",
-    ]
+    web_entry = source.resolve().relative_to(ROOT).as_posix()
     return (
         template.read_text(encoding="utf-8")
         .replace("{{python_version}}", _min_python_version(config["project"]["requires_python"]))
-        .replace("{{web_extra}}", "web")
+        .replace("{{web_entry}}", web_entry)
         .replace("{{port}}", str(WEB_PORT))
-        .replace("{{web_command}}", ", ".join(json.dumps(part) for part in command))
     )
 
 
-def _write_web_context(rendered: str) -> Path:
+def _requirement_names(pyproject: dict[str, Any]) -> list[str]:
+    project = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
+    extras = project.get("optional-dependencies") if isinstance(project.get("optional-dependencies"), dict) else {}
+    raw_entries = [*(project.get("dependencies") or []), *(extras.get("web") or [])]
+    names: list[str] = []
+    for entry in raw_entries:
+        match = re.match(r"\s*([A-Za-z0-9_.-]+)", str(entry))
+        if match:
+            names.append(match.group(1).lower().replace("_", "-"))
+    return names
+
+
+def _web_requirements_problems(lock: Path) -> list[str]:
+    text = lock.read_text(encoding="utf-8")
+    problems: list[str] = []
+    if "--hash=" not in text:
+        problems.append(f"{WEB_REQUIREMENTS_LOCK} must be hash-locked (pip --require-hashes)")
+    for name in _requirement_names(meta.load_pyproject(ROOT)):
+        if not re.search(rf"(?mi)^{re.escape(name)}[=<>!~\[]", text):
+            problems.append(f"{WEB_REQUIREMENTS_LOCK} is missing declared web dependency '{name}'")
+    return problems
+
+
+def _web_requirements_lock() -> Path:
+    lock = ROOT / WEB_REQUIREMENTS_LOCK
+    if not lock.is_file():
+        raise SetupError(
+            f"web packaging requires {WEB_REQUIREMENTS_LOCK}: export a hash-locked pip requirements file "
+            "covering project.dependencies and optional-dependencies.web "
+            "(for example `uv export --frozen --no-dev --extra web --no-emit-project "
+            f"--format requirements-txt --output-file {WEB_REQUIREMENTS_LOCK}`)"
+        )
+    problems = _web_requirements_problems(lock)
+    if problems:
+        raise SetupError("; ".join(problems))
+    return lock
+
+
+def _write_web_context(rendered: str, requirements_lock: Path) -> Path:
     context = ROOT / "build" / "web" / "context"
     shutil.rmtree(context.parent, ignore_errors=True)
     context.mkdir(parents=True)
-    for name in (PYPROJECT_FILE, README_FILE, "LICENSE", "NOTICE"):
+    for name in ("LICENSE", "NOTICE"):
         if (ROOT / name).is_file():
             shutil.copy2(ROOT / name, context / name)
+    shutil.copy2(requirements_lock, context / "requirements.txt")
     shutil.copytree(
         ROOT / "src",
         context / "src",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
-    )
-    shutil.copytree(
-        ROOT / GITHUB_DIR / "misc",
-        context / GITHUB_DIR / "misc",
-        ignore=shutil.ignore_patterns("node_modules", "__pycache__", "*.pyc", "tests"),
     )
     dockerfile = context / "Dockerfile"
     dockerfile.write_text(rendered, encoding="utf-8")
@@ -2205,7 +2233,8 @@ def _package_web(config: dict[str, Any], engine: str) -> int:
     template = ROOT / ".github/misc/templates/Dockerfile"
     if not template.is_file():
         raise SetupError("web container template is missing: .github/misc/templates/Dockerfile")
-    dockerfile = _write_web_context(_render_web_dockerfile(config, source, template))
+    lock = _web_requirements_lock()
+    dockerfile = _write_web_context(_render_web_dockerfile(config, source, template), lock)
     image_tag = re.sub(r"[^a-z0-9._-]+", "-", config["project"]["normalized_name"].lower())
     image_ref = f"{image_tag}:web-{config['project']['version']}"
     status = _web_build(engine, image_ref, dockerfile, dockerfile.parent)

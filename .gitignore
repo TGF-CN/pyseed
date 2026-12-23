@@ -17,7 +17,7 @@ venv/
 env/
 .python-version
 
-# Lockfiles (tool-neutral project: uv.lock is never committed)
+# Lockfiles: uv.lock is a local working file; the committed lock is pylock.toml
 uv.lock
 
 # Testing / coverage

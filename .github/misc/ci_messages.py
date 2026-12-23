@@ -20,7 +20,7 @@ import path_guard
 ROOT = Path(__file__).resolve().parents[2]
 
 
-REV_RANGE_RE = re.compile(r"^[0-9A-Za-z_][0-9A-Za-z_.^~/-]*$")
+REV_RANGE_RE = re.compile(r"^\w[\w.^~/-]*$")
 
 
 def _safe_rev_range(value: str) -> str | None:

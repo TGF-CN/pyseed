@@ -56,8 +56,8 @@ jobs:
           python .github/misc/init.py "${args[@]}"
           python .github/skills/_shared/skillkit/cli.py sync --view-mode copy
           python .github/skills/_shared/skillkit/cli.py sync --check --require
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          python -m pip install --only-binary :all: --require-hashes -r .github/misc/requirements/dev.txt
+          python -m pip install --only-binary :all: --no-deps -e .
           python .github/misc/gates.py all
           python .github/misc/gates.py build
           git add -A

@@ -136,7 +136,7 @@ jobs:
           cache: npm
           cache-dependency-path: .github/misc/package-lock.json
       - name: Install release tooling
-        run: npm ci --prefix .github/misc --no-audit --no-fund
+        run: npm ci --prefix .github/misc --no-audit --no-fund --ignore-scripts
       - name: Commitlint rule fixtures
         run: node --test .github/misc/tests/commitlint_rules.test.mjs
       - name: Lint PR title and commits

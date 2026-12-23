@@ -26,8 +26,9 @@ Skills view automatically.
   Cython source-scope compilation, non-Python extensions with `.pyi` stubs, SWIG
   external-language interop, and independent PySide6-Essentials+pyqtgraph desktop /
   Streamlit web GUI legs.
-- Tool-neutral development: `venv + pip`, `conda`, `mamba`, and `uv` all work; no
-  lockfile is committed. `python -m build` is the canonical PEP 517 frontend.
+- Tool-neutral development: `venv + pip`, `conda`, `mamba`, and `uv` all work. A PEP 751
+  `pylock.toml` lock is committed and CI installs from hash-locked exports under
+  `.github/misc/requirements/`. `python -m build` is the canonical PEP 517 frontend.
 - One quality gate implementation (`.github/misc/gates.py`) shared by CI, pre-commit,
   and editor tasks; exit `2` is a setup error, exit `1` is a failed gate.
 - Production CI: one emoji-triggered orchestrator dashboard, headless wheel matrix
@@ -90,8 +91,21 @@ python -m pip install -e ".[docs]"
 python docs/build.py --clean
 ```
 
-`uv` and `conda`/`mamba` are optional; CI does not assume a lockfile. Run `gates.py
-package headless` to build a wheel and validate the headless import/API smoke in a clean
+`uv` and `conda`/`mamba` are optional; CI installs from the committed hash-locked
+exports in `.github/misc/requirements/`. `pylock.toml` is the committed lock (PEP 751),
+while `uv.lock` stays local and gitignored. Refresh both after changing dependencies with:
+
+```bash
+uv lock
+uv export --frozen --no-dev --extra build --extra dev --extra test --extra docs \
+  --no-emit-project --format pylock.toml --output-file pylock.toml
+for extra in build dev test docs; do
+  uv export --frozen --no-dev --extra "$extra" --no-emit-project --format requirements-txt \
+    --no-header --no-annotate --output-file ".github/misc/requirements/$extra.txt"
+done
+```
+
+Run `gates.py package headless` to build a wheel and validate the headless import/API smoke in a clean
 temporary venv (`package cli` is a deprecated alias). See
 [`docs/sphinx/source/reference/release-checklist.rst`](docs/sphinx/source/reference/release-checklist.rst)
 for the release, optional PyPI Trusted Publishing and desktop signing checklist.

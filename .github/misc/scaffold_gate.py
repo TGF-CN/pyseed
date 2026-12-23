@@ -47,8 +47,16 @@ FIXTURE_PATCH_BODY = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n alpha\n+shown\n"
 PATCH_PATH_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
 
 
+def _normalized_bytes(path: Path) -> bytes:
+    data = path.read_bytes()
+    if b"\r\n" in data:
+        data = data.replace(b"\r\n", b"\n")
+    return data
+
+
 def sha256(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    # Normalize CRLF so Windows (autocrlf) and Linux checkouts hash the same bytes.
+    return hashlib.sha256(_normalized_bytes(path)).hexdigest()
 
 
 def repo_files(root: Path) -> set[str]:
@@ -225,8 +233,8 @@ def patch_covers_delta(local: Path, upstream: Path, tolerated: dict[str, dict[st
             continue
         if tree is None:
             continue
-        after = (tree / rel).read_bytes()
-        before = (Path(upstream) / rel).read_bytes()
+        after = _normalized_bytes(tree / rel)
+        before = _normalized_bytes(Path(upstream) / rel)
         if after != before:
             problems.append(
                 f"G6 {rel}: undoing {patch_rel} does not reproduce upstream "

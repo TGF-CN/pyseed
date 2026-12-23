@@ -10,7 +10,11 @@ license: Apache-2.0
 
 - Declare runtime dependencies in `[project].dependencies` and development tools in
   `[project.optional-dependencies]` (`dev`, `test`, `docs`, plus optional capability extras
-  such as `desktop`/`web`). There is no second dependency file and no committed lockfile.
+  such as `desktop`/`web`). There is no second dependency file; the committed lock is
+  `pylock.toml` and CI installs from the hash-locked exports in
+  `.github/misc/requirements/*.txt` (regenerate with `uv export` after changing extras;
+  `uv.lock` stays local and gitignored). Web container packaging also needs the
+  project-owned `.github/project/requirements-web.txt` hash-locked file.
 - Support `venv + pip`, `conda`, `mamba` and `uv` equally; CI and scripts call the current
   interpreter (`python -m ...`) and never require `uv`.
 - GUI frameworks are restricted: desktop uses `PySide6-Essentials` (the `PySide6`

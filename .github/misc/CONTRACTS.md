@@ -65,17 +65,25 @@ Unknown or malformed values fail loudly (`python .github/misc/gates.py config` /
 ## File placement (R15)
 
 Root whitelist (`gates.py layout`): `pyproject.toml`, `README.md`, `LICENSE`, `NOTICE`,
-`.gitignore`, `.editorconfig`, and a semantic-release-generated `CHANGELOG.md` (never hand-edited).
+`.gitignore`, `.editorconfig`, `pylock.toml`, and a semantic-release-generated `CHANGELOG.md`
+(never hand-edited).
 Everything else lives under `.github/misc/` (gates, configs, semantic-release/commitlint, contracts,
 templates), `.github/workflows/`, `.github/project/` (downstream private gates + patches),
 `.github/skills/`, `src/`, `tests/`, `docs/`, `.vscode/`, `.devcontainer/`.
 
 ## Tools & environment
 
-No lockfile is committed and no environment manager is assumed: `venv + pip`, `conda`, `mamba`
-and `uv` all work. Dev dependencies are `[project.optional-dependencies].dev`; CI runs the same
+No environment manager is assumed: `venv + pip`, `conda`, `mamba` and `uv` all work.
+Dev dependencies are `[project.optional-dependencies].dev`; CI runs the same
 `.github/misc/gates.py` entry point used locally. Exit codes: `0` clean, `1` gate failure,
-`2` setup error.
+`2` setup error. Dependency installs are locked: `pylock.toml` (PEP 751) is committed for
+lock detection, and CI/container installs use the hash-locked exports under
+`.github/misc/requirements/{build,dev,test,docs}.txt` with
+`pip install --only-binary :all: --require-hashes -r`. Regenerate them with `uv export`
+from the local (gitignored) `uv.lock` after changing dependencies. When `gui.web = true`,
+the container build additionally reads the project-owned
+`.github/project/requirements-web.txt` hash-locked requirements file (generated from the
+`web` extra); web packaging fails with setup error `2` when it is missing.
 
 ## Gates
 

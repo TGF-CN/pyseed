@@ -61,6 +61,7 @@ TEXT_SUFFIXES = {
 }
 README_FILE = "README.md"
 PYPROJECT_FILE = "pyproject.toml"
+REPO_NAME_KEY = "repository.name"
 REPO_FULL_NAME = "repository.full_name"
 PROJECT_ROOT_FILES = (README_FILE,)
 PROJECT_DIRS = ("src", "tests", "docs")
@@ -102,7 +103,7 @@ def event_summary(event: dict[str, Any]) -> dict[str, str]:
     owner = repo.get("owner") if isinstance(repo.get("owner"), dict) else {}
     head = event.get("head_commit") if isinstance(event.get("head_commit"), dict) else {}
     return {
-        "repository.name": str(repo.get("name", "")),
+        REPO_NAME_KEY: str(repo.get("name", "")),
         REPO_FULL_NAME: str(repo.get("full_name", "")),
         "repository.owner.login": str(owner.get("login", "")),
         "repository.html_url": str(repo.get("html_url", "")),
@@ -226,8 +227,28 @@ class _RenameContext:
 
 
 _TABLE_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
-_KEY_RE = re.compile(r'^(\s*)("?[A-Za-z0-9_.-]+"?)(\s*=\s*)(.+)$')
+_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _TEMPLATE_REPOSITORY_RE = re.compile(r"^\s*template_repository\s*=")
+
+
+def _match_key_line(body: str) -> tuple[str, str, str, str] | None:
+    """Split a TOML ``key = value`` line the same way the legacy regex did."""
+    stripped = body.lstrip()
+    indent = body[: len(body) - len(stripped)]
+    if "=" not in stripped:
+        return None
+    key_part, _, value = stripped.partition("=")
+    raw_key = key_part.rstrip()
+    if not raw_key:
+        return None
+    inner = raw_key.strip('"')
+    if not _BARE_KEY_RE.fullmatch(inner):
+        return None
+    value_body = value.lstrip()
+    if not value_body:
+        return None
+    eq = key_part[len(raw_key) :] + "=" + value[: len(value) - len(value_body)]
+    return indent, raw_key, eq, value_body
 
 
 def _source_repo(original: str, old_dist: str) -> tuple[str, str]:
@@ -374,9 +395,9 @@ def _rewrite_pyproject(
             section = header.group(1).strip()
             out.append(raw_line)
             continue
-        key_match = _KEY_RE.match(body)
+        key_match = _match_key_line(body)
         if key_match:
-            indent, raw_key, eq, value = key_match.groups()
+            indent, raw_key, eq, value = key_match
             key = raw_key.strip('"')
             line = _KeyLine(indent=indent, raw_key=raw_key, eq=eq, value=value, newline=newline)
             out.append(_key_line(section, key, line, ctx))
@@ -686,7 +707,7 @@ def _guard_reason(
 ) -> tuple[str, int] | None:
     template_repo = str(config.get("template_repository") or "")
     full_name = summary[REPO_FULL_NAME]
-    repo_name = summary["repository.name"]
+    repo_name = summary[REPO_NAME_KEY]
     if not config["is_template"]:
         return ("project is already initialized (tool.pyseed.is_template=false)", 0)
     if _is_upstream_repo(template_repo, full_name):
@@ -767,7 +788,7 @@ def run(
     old_import = str(config["import_name"])
     template_repo = str(config.get("template_repository") or "")
     full_name = summary[REPO_FULL_NAME]
-    repo_name = summary["repository.name"]
+    repo_name = summary[REPO_NAME_KEY]
     explicit = bool(package_name or import_name)
 
     guard = _guard_reason(

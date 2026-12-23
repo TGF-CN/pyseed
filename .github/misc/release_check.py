@@ -16,6 +16,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
 
+PYPROJECT_FILE = "pyproject.toml"
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_SUBJECT = re.compile(
     r"^chore\(release\): (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?) \[skip ci\]$"
@@ -35,7 +36,7 @@ def verify_head(root: Path) -> int:
         print(f"[release_check] HEAD is not a release commit: {subject!r} (nothing to verify)")
         return 0
     version = match.group(1)
-    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    pyproject = tomllib.loads((root / PYPROJECT_FILE).read_text(encoding="utf-8"))
     project = pyproject.get("project") if isinstance(pyproject, dict) else {}
     current = str(project.get("version", "")) if isinstance(project, dict) else ""
     if current != version:
@@ -44,11 +45,11 @@ def verify_head(root: Path) -> int:
     changed = [
         line for line in _git(root, ["diff", "--name-only", "HEAD~1", "HEAD"]).stdout.splitlines() if line.strip()
     ]
-    extra = sorted(set(changed) - {"pyproject.toml", "CHANGELOG.md"})
+    extra = sorted(set(changed) - {PYPROJECT_FILE, "CHANGELOG.md"})
     if extra:
         print(f"[release_check] FAIL: release commit changed unexpected files: {extra}", file=sys.stderr)
         return 1
-    diff = _git(root, ["diff", "HEAD~1", "HEAD", "--", "pyproject.toml"]).stdout.splitlines()
+    diff = _git(root, ["diff", "HEAD~1", "HEAD", "--", PYPROJECT_FILE]).stdout.splitlines()
     changed_lines = [line for line in diff if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
     if any(not re.match(r'^[+-]version = "', line) for line in changed_lines):
         print(
