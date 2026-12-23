@@ -14,7 +14,7 @@ module.exports = {
     (commit) => /^Merge\b/.test(commit),
     (commit) => /^Revert\b/.test(commit),
     (commit) => /^Initial commit\b/.test(commit),
-    (commit) => /^chore\(release\):/.test(commit),
+    (commit) => commit.startsWith('chore(release):'),
   ],
   rules: {
     'canonical-scope': [2, 'always'],

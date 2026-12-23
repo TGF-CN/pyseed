@@ -7,6 +7,8 @@ import argparse
 import re
 from pathlib import Path
 
+import path_guard
+
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10
@@ -19,7 +21,10 @@ SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?
 def update_version(root: Path, version: str) -> None:
     if not SEMVER_RE.match(version):
         raise SystemExit(f"release_version: invalid semantic version {version!r}")
-    path = root / "pyproject.toml"
+    try:
+        path = path_guard.confine_path(Path(root) / "pyproject.toml", Path(root))
+    except path_guard.UnsafePathError as exc:
+        raise SystemExit(f"release_version: {exc}") from exc
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     section = ""
     replaced = 0

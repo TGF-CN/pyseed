@@ -25,8 +25,9 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 MISC = Path(__file__).resolve().parent
@@ -35,6 +36,7 @@ if str(MISC) not in sys.path:
     sys.path.insert(0, str(MISC))
 
 import meta  # noqa: E402
+import path_guard  # noqa: E402
 import scaffold_gate  # noqa: E402
 
 DIST_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*$")
@@ -57,7 +59,10 @@ TEXT_SUFFIXES = {
     ".yml",
     ".sh",
 }
-PROJECT_ROOT_FILES = ("README.md",)
+README_FILE = "README.md"
+PYPROJECT_FILE = "pyproject.toml"
+REPO_FULL_NAME = "repository.full_name"
+PROJECT_ROOT_FILES = (README_FILE,)
 PROJECT_DIRS = ("src", "tests", "docs")
 TEMPLATE_COMMIT_MESSAGE = "chore(:wrench:): initialize project identity"
 
@@ -79,7 +84,10 @@ def read_event(path: str | None) -> dict[str, Any]:
     """Read the GitHub event payload without any network/API dependency."""
     if not path:
         return {}
-    payload_path = Path(path)
+    try:
+        payload_path = path_guard.confine_github_file_path(path)
+    except path_guard.UnsafePathError as exc:
+        raise InitError(f"refusing event payload path: {exc}") from exc
     if not payload_path.is_file():
         return {}
     try:
@@ -95,7 +103,7 @@ def event_summary(event: dict[str, Any]) -> dict[str, str]:
     head = event.get("head_commit") if isinstance(event.get("head_commit"), dict) else {}
     return {
         "repository.name": str(repo.get("name", "")),
-        "repository.full_name": str(repo.get("full_name", "")),
+        REPO_FULL_NAME: str(repo.get("full_name", "")),
         "repository.owner.login": str(owner.get("login", "")),
         "repository.html_url": str(repo.get("html_url", "")),
         "repository.default_branch": str(repo.get("default_branch", "")),
@@ -116,6 +124,23 @@ def is_template_initial_push(event: dict[str, Any]) -> bool:
 
 def _target_with_override(override: str | None, derived: str) -> str:
     return override.strip() if override and override.strip() else derived.strip()
+
+
+def _derive_import_name(raw_package: str, import_override: str | None) -> str:
+    if import_override and import_override.strip():
+        import_name = import_override.strip()
+        if not IMPORT_NAME_RE.match(import_name) or keyword.iskeyword(import_name):
+            raise InitError(f"--import-name {import_name!r} must be a lowercase, non-keyword Python identifier")
+        return import_name
+    candidate = re.sub(r"\W+", "_", raw_package, flags=re.ASCII).lower().strip("_")
+    if not candidate or candidate[0].isdigit() or keyword.iskeyword(candidate):
+        raise InitError(
+            f"cannot derive a safe Python identifier from {raw_package!r}; provide --name/--import-name explicitly"
+        )
+    import_name = meta.normalize_import_name(raw_package)
+    if keyword.iskeyword(import_name) or import_name[0].isdigit():
+        raise InitError(f"cannot derive a safe import name from {raw_package!r}")
+    return import_name
 
 
 def resolve_target(
@@ -145,21 +170,7 @@ def resolve_target(
     normalized = meta.normalize_dist_name(raw_package)
     if not normalized:
         raise InitError(f"cannot normalize project name {raw_package!r}")
-
-    if import_override and import_override.strip():
-        import_name = import_override.strip()
-        if not IMPORT_NAME_RE.match(import_name) or keyword.iskeyword(import_name):
-            raise InitError(f"--import-name {import_name!r} must be a lowercase, non-keyword Python identifier")
-    else:
-        candidate = re.sub(r"[^0-9A-Za-z_]+", "_", raw_package).lower().strip("_")
-        if not candidate or candidate[0].isdigit() or keyword.iskeyword(candidate):
-            raise InitError(
-                f"cannot derive a safe Python identifier from {raw_package!r}; provide --name/--import-name explicitly"
-            )
-        import_name = meta.normalize_import_name(raw_package)
-        if keyword.iskeyword(import_name) or import_name[0].isdigit():
-            raise InitError(f"cannot derive a safe import name from {raw_package!r}")
-
+    import_name = _derive_import_name(raw_package, import_override)
     if not is_upstream and (normalized == meta.normalize_dist_name(old_dist) or import_name == old_import):
         raise InitError(
             f"target identity {normalized!r}/{import_name!r} collides with the template identity; "
@@ -195,6 +206,141 @@ def _replace_module_tokens(text: str, old_import: str, new_import: str) -> str:
     return text
 
 
+class _KeyLine(NamedTuple):
+    indent: str
+    raw_key: str
+    eq: str
+    value: str
+    newline: str
+
+
+@dataclass
+class _RenameContext:
+    old_dist: str
+    old_import: str
+    new_dist: str
+    new_import: str
+    summary: dict[str, str]
+    old_url: str
+    new_url: str
+
+
+_TABLE_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+_KEY_RE = re.compile(r'^(\s*)("?[A-Za-z0-9_.-]+"?)(\s*=\s*)(.+)$')
+_TEMPLATE_REPOSITORY_RE = re.compile(r"^\s*template_repository\s*=")
+
+
+def _source_repo(original: str, old_dist: str) -> tuple[str, str]:
+    old_owner = "zc0718"
+    old_repo = old_dist
+    match = re.search(r"https://github\.com/([^/\s\"']+)/([^/\s\"']+)", original)
+    if match:
+        old_owner, old_repo = match.group(1), match.group(2)
+    return old_owner, old_repo
+
+
+def _target_repo_url(summary: dict[str, str], old_owner: str, old_repo: str, old_dist: str, new_dist: str) -> str:
+    new_owner, _, new_repo = summary[REPO_FULL_NAME].partition("/")
+    if not new_repo:
+        new_owner = old_owner
+        new_repo = old_repo if old_repo != old_dist else new_dist
+    return summary["repository.html_url"] or f"https://github.com/{new_owner}/{new_repo}"
+
+
+def _rewrite_project_url_value(key: str, value: str, new_url: str) -> str:
+    if key == "Issues":
+        return f'"{new_url}/issues"'
+    if key == "Changelog":
+        return f'"{new_url}/blob/main/CHANGELOG.md"'
+    if key in {"Homepage", "Repository"} or _url_hostname(value) == "github.com":
+        return f'"{new_url}"'
+    return value
+
+
+def _rewrite_script_command(command: str, old_dist: str, old_import: str, new_dist: str, new_import: str) -> str:
+    if command in (old_dist, old_import):
+        return new_dist
+    if command.startswith(f"{old_dist}-"):
+        return f"{new_dist}{command[len(old_dist) :]}"
+    if command.startswith(f"{old_import}-"):
+        return f"{new_import}{command[len(old_import) :]}"
+    return command
+
+
+def _project_section_line(section: str, key: str, line: _KeyLine, ctx: _RenameContext) -> str | None:
+    if section == "project" and key == "name":
+        return f'{line.indent}{line.raw_key}{line.eq}"{ctx.new_dist}"{line.newline}'
+    if section == "project" and key == "description":
+        description = ctx.summary["repository.description"].strip() or "A governed Python project."
+        return f"{line.indent}{line.raw_key}{line.eq}{json.dumps(description, ensure_ascii=False)}{line.newline}"
+    if section == "project" and key == "authors":
+        return f'{line.indent}{line.raw_key}{line.eq}[{{ name = "Project contributors" }}]{line.newline}'
+    if section == "project.urls":
+        value = _rewrite_project_url_value(key, line.value, ctx.new_url)
+        return f"{line.indent}{line.raw_key}{line.eq}{value}{line.newline}"
+    if section == "project.scripts":
+        command = _rewrite_script_command(key, ctx.old_dist, ctx.old_import, ctx.new_dist, ctx.new_import)
+        value = _replace_module_tokens(line.value, ctx.old_import, ctx.new_import)
+        return f'{line.indent}"{command}"{line.eq}{value}{line.newline}'
+    return None
+
+
+def _tool_pyseed_line(section: str, key: str, line: _KeyLine, new_import: str) -> str | None:
+    if section != "tool.pyseed":
+        return None
+    if key == "is_template":
+        return f"{line.indent}{line.raw_key} = false{line.newline}"
+    if key == "import_name":
+        return f'{line.indent}{line.raw_key} = "{new_import}"{line.newline}'
+    return None
+
+
+def _module_list_value(section: str, key: str, value: str, old_import: str, new_import: str) -> str | None:
+    targets = {"tool.coverage.run": "source", "tool.mypy": "packages"}
+    if targets.get(section) != key:
+        return None
+    return re.sub(rf"\b{re.escape(old_import)}\b", new_import, value)
+
+
+def _generic_key_line(section: str, key: str, line: _KeyLine, ctx: _RenameContext) -> str:
+    value = _replace_module_tokens(line.value, ctx.old_import, ctx.new_import)
+    targets = {"tool.pyseed.interop.targets", "tool.pyseed.foreign.extensions"}
+    if section in targets and key in {"module", "output"}:
+        value = re.sub(rf'"({re.escape(ctx.old_import)})(?=[._-])', rf'"{ctx.new_import}', value)
+    return f"{line.indent}{line.raw_key}{line.eq}{value}{line.newline}"
+
+
+def _key_line(section: str, key: str, line: _KeyLine, ctx: _RenameContext) -> str:
+    handled = _project_section_line(section, key, line, ctx)
+    if handled is not None:
+        return handled
+    handled = _tool_pyseed_line(section, key, line, ctx.new_import)
+    if handled is not None:
+        return handled
+    module_value = _module_list_value(section, key, line.value, ctx.old_import, ctx.new_import)
+    if module_value is not None:
+        return f"{line.indent}{line.raw_key}{line.eq}{module_value}{line.newline}"
+    return _generic_key_line(section, key, line, ctx)
+
+
+def _free_line(line: str, section: str, ctx: _RenameContext) -> str:
+    line = line.replace(f"src/{ctx.old_import}", f"src/{ctx.new_import}")
+    targets = {"tool.pyseed.interop.targets", "tool.pyseed.foreign.extensions"}
+    if section in targets:
+        line = re.sub(rf'"({re.escape(ctx.old_import)})(?=[._-])', rf'"{ctx.new_import}', line)
+    return re.sub(rf"{re.escape(ctx.old_url)}(?![A-Za-z0-9_-])", ctx.new_url, line)
+
+
+def _final_url_rewrite(text: str, ctx: _RenameContext) -> str:
+    out: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if _TEMPLATE_REPOSITORY_RE.match(line):
+            out.append(line)
+        else:
+            out.append(re.sub(rf"{re.escape(ctx.old_url)}(?![A-Za-z0-9_-])", ctx.new_url, line))
+    return "".join(out)
+
+
 def _rewrite_pyproject(
     root: Path,
     old_dist: str,
@@ -203,115 +349,40 @@ def _rewrite_pyproject(
     new_import: str,
     event: dict[str, Any],
 ) -> tuple[str, str]:
-    path = root / "pyproject.toml"
+    path = root / PYPROJECT_FILE
     original = path.read_text(encoding="utf-8")
-    lines = original.splitlines(keepends=True)
     summary = event_summary(event)
-    new_full_name = summary["repository.full_name"]
-    new_html_url = summary["repository.html_url"]
-
-    old_owner = "zc0718"
-    old_repo = old_dist
-    match = re.search(r"https://github\.com/([^/\s\"']+)/([^/\s\"']+)", original)
-    if match:
-        old_owner, old_repo = match.group(1), match.group(2)
-    new_owner, _, new_repo = new_full_name.partition("/")
-    if not new_repo:
-        new_owner = old_owner
-        new_repo = old_repo if old_repo != old_dist else new_dist
-    new_repo_slug = f"{new_owner}/{new_repo}"
-    new_url = new_html_url or f"https://github.com/{new_repo_slug}"
+    old_owner, old_repo = _source_repo(original, old_dist)
     old_url = f"https://github.com/{old_owner}/{old_repo}"
-
+    new_url = _target_repo_url(summary, old_owner, old_repo, old_dist, new_dist)
+    ctx = _RenameContext(
+        old_dist=old_dist,
+        old_import=old_import,
+        new_dist=new_dist,
+        new_import=new_import,
+        summary=summary,
+        old_url=old_url,
+        new_url=new_url,
+    )
     section = ""
     out: list[str] = []
-    table_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
-    key_re = re.compile(r'^(\s*)("?[A-Za-z0-9_.-]+"?)(\s*=\s*)(.+?)(\r?\n)?$')
-    for line in lines:
-        header = table_re.match(line)
+    for raw_line in original.splitlines(keepends=True):
+        body = raw_line.rstrip("\r\n")
+        newline = raw_line[len(body) :]
+        header = _TABLE_RE.match(body)
         if header:
             section = header.group(1).strip()
-            out.append(line)
+            out.append(raw_line)
             continue
-        key_match = key_re.match(line)
+        key_match = _KEY_RE.match(body)
         if key_match:
-            indent, raw_key, eq, value, newline = key_match.groups()
-            newline = newline or ""
+            indent, raw_key, eq, value = key_match.groups()
             key = raw_key.strip('"')
-            if section == "project" and key == "name":
-                out.append(f'{indent}{raw_key}{eq}"{new_dist}"{newline}')
-                continue
-            if section == "project" and key == "description":
-                description = summary["repository.description"].strip() or "A governed Python project."
-                out.append(f"{indent}{raw_key}{eq}{json.dumps(description, ensure_ascii=False)}{newline}")
-                continue
-            if section == "project" and key == "authors":
-                out.append(f'{indent}{raw_key}{eq}[{{ name = "Project contributors" }}]{newline}')
-                continue
-            if section == "project.urls":
-                if _url_hostname(value) == "github.com" or key in {"Homepage", "Repository", "Issues", "Changelog"}:
-                    if key == "Issues":
-                        value = f'"{new_url}/issues"'
-                    elif key == "Changelog":
-                        value = f'"{new_url}/blob/main/CHANGELOG.md"'
-                    else:
-                        value = f'"{new_url}"'
-                out.append(f"{indent}{raw_key}{eq}{value}{newline}")
-                continue
-            if section == "project.scripts":
-                command = key
-                if command in (old_dist, old_import):
-                    command = new_dist
-                elif command.startswith(f"{old_dist}-"):
-                    command = f"{new_dist}{command[len(old_dist) :]}"
-                elif command.startswith(f"{old_import}-"):
-                    command = f"{new_import}{command[len(old_import) :]}"
-                value = _replace_module_tokens(value, old_import, new_import)
-                out.append(f'{indent}"{command}"{eq}{value}{newline}')
-                continue
-            if section == "tool.pyseed" and key == "is_template":
-                out.append(f"{indent}{raw_key} = false{newline}")
-                continue
-            if section == "tool.pyseed" and key == "import_name":
-                out.append(f'{indent}{raw_key} = "{new_import}"{newline}')
-                continue
-            if section == "tool.coverage.run" and key == "source":
-                value = re.sub(rf"\b{re.escape(old_import)}\b", new_import, value)
-                out.append(f"{indent}{raw_key}{eq}{value}{newline}")
-                continue
-            if section == "tool.mypy" and key == "packages":
-                value = re.sub(rf"\b{re.escape(old_import)}\b", new_import, value)
-                out.append(f"{indent}{raw_key}{eq}{value}{newline}")
-                continue
-            # generic structured token updates inside values (paths/module prefixes only)
-            value = _replace_module_tokens(value, old_import, new_import)
-            if section in {"tool.pyseed.interop.targets", "tool.pyseed.foreign.extensions"} and key in {
-                "module",
-                "output",
-            }:
-                value = re.sub(
-                    rf'"({re.escape(old_import)})(?=[._-])',
-                    rf'"{new_import}',
-                    value,
-                )
-            out.append(f"{indent}{raw_key}{eq}{value}{newline}")
+            line = _KeyLine(indent=indent, raw_key=raw_key, eq=eq, value=value, newline=newline)
+            out.append(_key_line(section, key, line, ctx))
             continue
-        # lines inside multiline arrays / comments: only rewrite exact src/ and quoted module tokens
-        line = line.replace(f"src/{old_import}", f"src/{new_import}")
-        if section in {"tool.pyseed.interop.targets", "tool.pyseed.foreign.extensions"}:
-            line = re.sub(rf'"({re.escape(old_import)})(?=[._-])', rf'"{new_import}', line)
-        line = re.sub(rf"{re.escape(old_url)}(?![A-Za-z0-9_-])", new_url, line)
-        out.append(line)
-
-    text = "".join(out)
-    # Replace any remaining project URL occurrences outside the template_repository line.
-    text_lines = []
-    for line in text.splitlines(keepends=True):
-        if re.match(r"^\s*template_repository\s*=", line):
-            text_lines.append(line)
-        else:
-            text_lines.append(re.sub(rf"{re.escape(old_url)}(?![A-Za-z0-9_-])", new_url, line))
-    path.write_text("".join(text_lines), encoding="utf-8")
+        out.append(_free_line(raw_line, section, ctx))
+    path.write_text(_final_url_rewrite("".join(out), ctx), encoding="utf-8")
     return old_url, new_url
 
 
@@ -333,23 +404,26 @@ def _rename_package_dir(root: Path, old_import: str, new_import: str) -> None:
     shutil.move(str(old_dir), str(new_dir))
 
 
+def _iter_text_files(base: Path) -> list[Path]:
+    found: list[Path] = []
+    for path in sorted(base.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
+            continue
+        if any(part in {"__pycache__", "build", ".venv", ".git"} for part in path.parts):
+            continue
+        found.append(path)
+    return found
+
+
 def _project_owned_files(root: Path) -> list[Path]:
     patterns_path = root / ".github/misc/scaffold-paths.txt"
     patterns = scaffold_gate.load_patterns(root) if patterns_path.is_file() else []
-    files: list[Path] = []
-    for name in PROJECT_ROOT_FILES:
-        candidate = root / name
-        if candidate.is_file():
-            files.append(candidate)
+    files = [root / name for name in PROJECT_ROOT_FILES if (root / name).is_file()]
     for dirname in PROJECT_DIRS:
         base = root / dirname
         if not base.is_dir():
             continue
-        for path in sorted(base.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
-                continue
-            if any(part in {"__pycache__", "build", ".venv", ".git"} for part in path.parts):
-                continue
+        for path in _iter_text_files(base):
             rel = path.relative_to(root).as_posix()
             if patterns and scaffold_gate.matches(rel, patterns):
                 continue
@@ -370,7 +444,7 @@ def _rewrite_project_file(
     text = path.read_text(encoding="utf-8")
     if old_url and new_url and old_url != new_url:
         text = text.replace(old_url, new_url)
-    if path.name == "README.md":
+    if path.name == README_FILE:
         text = re.sub(
             r"^A reusable, governed Python project template.*?\n\n",
             "A governed Python project with `pyproject.toml` as the single configuration\n"
@@ -387,32 +461,53 @@ def _rewrite_project_file(
     text = text.replace(f"/{old_dist}.svg", f"/{new_dist}.svg")
     text = text.replace(f"/{old_dist}/", f"/{new_dist}/")
 
-    def bare(token: str, replacement: str, source: str) -> str:
-        # Keep config namespace tokens such as `[tool.pyseed]` / `tool.pyseed.*` intact.
-        return re.sub(rf"(?<![.\w-]){re.escape(token)}(?![.\w-])", replacement, source)
-
     # Remaining standalone old identity tokens are prose/distribution/string names.
     if path.suffix in {".py", ".pyi"}:
-        text = bare(old_import, new_dist, text)
-        text = bare(old_dist, new_dist, text)
-    elif path.suffix in {".pyx", ".c", ".h", ".i"}:
-        text = bare(old_import, new_import, text)
-        text = bare(old_dist, new_dist, text)
+        text = _bare_token(old_import, new_dist, text)
+        text = _bare_token(old_dist, new_dist, text)
     elif path.suffix == ".md":
-        text = bare(old_dist, new_dist, text)
-        text = bare(old_import, new_import, text)
-    elif path.suffix == ".rst":
-        text = re.sub(rf"(pip install\s+){re.escape(old_dist)}\b", rf"\1{new_dist}", text)
-        text = bare(old_import, new_import, text)
-        text = bare(old_dist, new_dist, text)
+        text = _bare_token(old_dist, new_dist, text)
+        text = _bare_token(old_import, new_import, text)
     else:
-        text = bare(old_import, new_import, text)
-        text = bare(old_dist, new_dist, text)
+        text = _rewrite_generic_tokens(text, path.suffix, old_dist, old_import, new_dist, new_import)
     if text != path.read_text(encoding="utf-8"):
         path.write_text(text, encoding="utf-8")
 
 
-def _rewrite_contract(root: Path, old_dist: str, old_import: str, new_dist: str, new_import: str) -> bool:
+def _bare_token(token: str, replacement: str, source: str) -> str:
+    # Keep config namespace tokens such as `[tool.pyseed]` / `tool.pyseed.*` intact.
+    return re.sub(rf"(?<![.\w-]){re.escape(token)}(?![.\w-])", replacement, source)
+
+
+def _rewrite_generic_tokens(
+    text: str, suffix: str, old_dist: str, old_import: str, new_dist: str, new_import: str
+) -> str:
+    if suffix == ".rst":
+        text = re.sub(rf"(pip install\s+){re.escape(old_dist)}\b", rf"\1{new_dist}", text)
+    text = _bare_token(old_import, new_import, text)
+    text = _bare_token(old_dist, new_dist, text)
+    return text
+
+
+def _rewrite_provider(provider: str, old_import: str, new_import: str) -> str:
+    if provider == old_import:
+        return new_import
+    prefixes = (f"{old_import}:", f"{old_import}.")
+    if provider.startswith(prefixes):
+        return f"{new_import}{provider[len(old_import) :]}"
+    return provider
+
+
+def _rewrite_contract_providers(data: dict[str, Any], old_import: str, new_import: str) -> None:
+    symbols = data.get("symbols")
+    if not isinstance(symbols, dict):
+        return
+    for entry in symbols.values():
+        if isinstance(entry, dict) and isinstance(entry.get("provider"), str):
+            entry["provider"] = _rewrite_provider(entry["provider"], old_import, new_import)
+
+
+def _rewrite_contract(root: Path, old_import: str, new_import: str) -> bool:
     path = root / ".github/misc/contracts/public_api.json"
     if not path.is_file():
         return False
@@ -423,17 +518,7 @@ def _rewrite_contract(root: Path, old_dist: str, old_import: str, new_dist: str,
     if not isinstance(data, dict):
         return False
     data["module"] = new_import
-    symbols = data.get("symbols")
-    if isinstance(symbols, dict):
-        for entry in symbols.values():
-            if not isinstance(entry, dict):
-                continue
-            provider = entry.get("provider")
-            if isinstance(provider, str):
-                if provider == old_import:
-                    entry["provider"] = new_import
-                elif provider.startswith(f"{old_import}:") or provider.startswith(f"{old_import}."):
-                    entry["provider"] = f"{new_import}{provider[len(old_import) :]}"
+    _rewrite_contract_providers(data, old_import, new_import)
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return True
 
@@ -467,7 +552,7 @@ def apply_rename(
     _rename_package_dir(root, old_import, new_import)
     changed.append(f"src/{old_import} -> src/{new_import}")
     old_url, new_url = _rewrite_pyproject(root, old_dist, old_import, new_dist, new_import, event)
-    changed.append("pyproject.toml")
+    changed.append(PYPROJECT_FILE)
     for path in _project_owned_files(root):
         _rewrite_project_file(
             path,
@@ -479,7 +564,7 @@ def apply_rename(
             new_url=new_url,
         )
         changed.append(path.relative_to(root).as_posix())
-    if _rewrite_contract(root, old_dist, old_import, new_dist, new_import):
+    if _rewrite_contract(root, old_import, new_import):
         changed.append(".github/misc/contracts/public_api.json")
         # Keep the generated review checklist byte-identical to the updated contract.
         gate = root / ".github/misc/gates.py"
@@ -506,7 +591,7 @@ def _project_identity_tokens(root: Path, config: dict[str, Any]) -> set[str]:
         str(config.get("import_name", "")),
         str(config.get("project", {}).get("name", "")),
     }
-    path = root / "pyproject.toml"
+    path = root / PYPROJECT_FILE
     if not path.is_file():
         return {token for token in tokens if token}
     section = ""
@@ -547,10 +632,10 @@ def _validate_after_rename(root: Path) -> list[str]:
     if config["is_template"]:
         problems.append("tool.pyseed.is_template is still true after initialization")
     tokens = _project_identity_tokens(root, config)
-    for rel in ("README.md", "pyproject.toml"):
+    for rel in (README_FILE, PYPROJECT_FILE):
         lines = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
         for lineno, line in enumerate(lines, start=1):
-            if rel == "pyproject.toml" and re.match(r"^\s*template_repository\s*=", line):
+            if rel == PYPROJECT_FILE and re.match(r"^\s*template_repository\s*=", line):
                 continue
             scrubbed = _scrub_identity(line, tokens)
             if re.search(r"(?<!\.)\bpyseed\b", scrubbed, re.IGNORECASE):
@@ -558,7 +643,7 @@ def _validate_after_rename(root: Path) -> list[str]:
     old_pkg = root / "src" / "pyseed"
     if old_pkg.exists():
         problems.append("src/pyseed/ still exists")
-    readme = (root / "README.md").read_text(encoding="utf-8", errors="replace")
+    readme = (root / README_FILE).read_text(encoding="utf-8", errors="replace")
     if "GitHub Template repository" in readme:
         problems.append("README.md still describes the GitHub Template repository lifecycle")
     return problems
@@ -567,11 +652,89 @@ def _validate_after_rename(root: Path) -> list[str]:
 def _write_github_output(path: str | None, values: dict[str, str]) -> None:
     if not path:
         return
-    target = Path(path)
+    try:
+        target = path_guard.confine_github_file_path(path)
+    except path_guard.UnsafePathError as exc:
+        raise InitError(f"refusing GitHub output path: {exc}") from exc
     with target.open("a", encoding="utf-8") as handle:
         for key, value in values.items():
             safe = str(value).replace("\n", " ").replace("\r", " ")
             handle.write(f"{key}={safe}\n")
+
+
+def _noop(github_output: str | None, reason: str, *, status: int = 0) -> int:
+    print(f"[init] no-op: {reason}")
+    _write_github_output(
+        github_output,
+        {"should_run": "false", "reason": reason, "package_name": "", "import_name": ""},
+    )
+    return status
+
+
+def _is_upstream_repo(template_repo: str, full_name: str) -> bool:
+    return bool(template_repo and full_name and full_name.lower() == template_repo.lower())
+
+
+def _guard_reason(
+    config: dict[str, Any],
+    summary: dict[str, str],
+    *,
+    explicit: bool,
+    from_event: bool,
+    event: dict[str, Any],
+    inferred_event: str,
+) -> tuple[str, int] | None:
+    template_repo = str(config.get("template_repository") or "")
+    full_name = summary[REPO_FULL_NAME]
+    repo_name = summary["repository.name"]
+    if not config["is_template"]:
+        return ("project is already initialized (tool.pyseed.is_template=false)", 0)
+    if _is_upstream_repo(template_repo, full_name):
+        return ("upstream template repository; refusing to rewrite template identity", 0)
+    if not explicit:
+        if not from_event:
+            return ("no --name/--import-name and no --from-event requested", 2)
+        if inferred_event != "workflow_dispatch" and not is_template_initial_push(event):
+            return ("event is not a template initial push (created/before guard)", 0)
+    if not repo_name and not explicit:
+        return ("event payload carries no repository.name", 2)
+    return None
+
+
+def _report_invalid_target(github_output: str | None, reason: str, *, from_event: bool, detect: bool) -> int:
+    manual = "python .github/misc/init.py --name <valid-package-name> --import-name <valid_import_name>"
+    print(f"::notice::template initialization skipped: {reason}")
+    print(f"::notice::run manually with an explicit name: {manual}")
+    _write_github_output(
+        github_output,
+        {"should_run": "false", "reason": reason, "package_name": "", "import_name": ""},
+    )
+    return 0 if (from_event or detect) else 2
+
+
+def _report_detect(github_output: str | None, target_dist: str, target_import: str) -> int:
+    print(f"[init] should_run=true package_name={target_dist} import_name={target_import}")
+    _write_github_output(
+        github_output,
+        {
+            "should_run": "true",
+            "reason": "template initial push or explicit dispatch",
+            "package_name": target_dist,
+            "import_name": target_import,
+        },
+    )
+    return 0
+
+
+def _report_changed(changed: list[str]) -> None:
+    print(f"[init] updated {len(changed)} path(s)")
+    for item in changed:
+        print(f"[init]   {item}")
+
+
+def _report_problems(problems: list[str]) -> None:
+    for problem in problems:
+        print(f"[init] validation error: {problem}", file=sys.stderr)
 
 
 def run(
@@ -603,34 +766,16 @@ def run(
     old_dist = str(config["project"]["name"])
     old_import = str(config["import_name"])
     template_repo = str(config.get("template_repository") or "")
-    full_name = summary["repository.full_name"]
+    full_name = summary[REPO_FULL_NAME]
     repo_name = summary["repository.name"]
     explicit = bool(package_name or import_name)
 
-    def noop(reason: str, *, status: int = 0) -> int:
-        print(f"[init] no-op: {reason}")
-        _write_github_output(
-            github_output,
-            {"should_run": "false", "reason": reason, "package_name": "", "import_name": ""},
-        )
-        return status
+    guard = _guard_reason(
+        config, summary, explicit=explicit, from_event=from_event, event=event, inferred_event=inferred_event
+    )
+    if guard is not None:
+        return _noop(github_output, guard[0], status=guard[1])
 
-    if not config["is_template"]:
-        return noop("project is already initialized (tool.pyseed.is_template=false)")
-    if template_repo and full_name and full_name.lower() == template_repo.lower():
-        return noop("upstream template repository; refusing to rewrite template identity")
-
-    if not explicit and not from_event:
-        return noop("no --name/--import-name and no --from-event requested", status=2)
-    if not explicit and from_event:
-        if inferred_event == "workflow_dispatch":
-            pass
-        elif not is_template_initial_push(event):
-            return noop("event is not a template initial push (created/before guard)")
-    if not repo_name and not explicit:
-        return noop("event payload carries no repository.name", status=2)
-
-    upstream = bool(template_repo and full_name and full_name.lower() == template_repo.lower())
     try:
         target_dist, target_import = resolve_target(
             package_override=package_name,
@@ -638,32 +783,13 @@ def run(
             repo_name=repo_name,
             old_dist=old_dist,
             old_import=old_import,
-            is_upstream=upstream,
+            is_upstream=_is_upstream_repo(template_repo, full_name),
         )
     except InitError as exc:
-        reason = str(exc)
-        manual = "python .github/misc/init.py --name <valid-package-name> --import-name <valid_import_name>"
-        print(f"::notice::template initialization skipped: {reason}")
-        print(f"::notice::run manually with an explicit name: {manual}")
-        _write_github_output(
-            github_output,
-            {"should_run": "false", "reason": reason, "package_name": "", "import_name": ""},
-        )
-        return 0 if (from_event or detect) else 2
+        return _report_invalid_target(github_output, str(exc), from_event=from_event, detect=detect)
 
     if detect:
-        print(f"[init] should_run=true package_name={target_dist} import_name={target_import}")
-        _write_github_output(
-            github_output,
-            {
-                "should_run": "true",
-                "reason": "template initial push or explicit dispatch",
-                "package_name": target_dist,
-                "import_name": target_import,
-            },
-        )
-        return 0
-
+        return _report_detect(github_output, target_dist, target_import)
     if not apply:
         return 0
     print(f"[init] initializing: {old_dist}/{old_import} -> {target_dist}/{target_import}")
@@ -677,12 +803,9 @@ def run(
     )
     problems = _validate_after_rename(root)
     if problems:
-        for problem in problems:
-            print(f"[init] validation error: {problem}", file=sys.stderr)
+        _report_problems(problems)
         return 1
-    print(f"[init] updated {len(changed)} path(s)")
-    for item in changed:
-        print(f"[init]   {item}")
+    _report_changed(changed)
     _write_github_output(
         github_output,
         {

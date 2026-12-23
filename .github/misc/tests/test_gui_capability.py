@@ -9,12 +9,14 @@ import sys
 import zipfile
 from pathlib import Path
 
+import pytest
+
 MISC = Path(__file__).resolve().parents[1]
 ROOT = MISC.parents[1]
 
 
-def test_windows_wxs_document_installs_full_bundle(tmp_path: Path) -> None:
-    sys.path.insert(0, str(MISC))
+def test_windows_wxs_document_installs_full_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(MISC))
     import gates
 
     bundle = tmp_path / "demo"
@@ -43,8 +45,10 @@ def test_windows_wxs_document_installs_full_bundle(tmp_path: Path) -> None:
     assert '<ComponentRef Id="MainExecutable" />' in document
 
 
-def test_desktop_license_bundle_contains_project_and_lgpl_files(tmp_path: Path) -> None:
-    sys.path.insert(0, str(MISC))
+def test_desktop_license_bundle_contains_project_and_lgpl_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(MISC))
     import gates
 
     files = gates._materialize_desktop_licenses(tmp_path / "licenses", distributions=())
@@ -60,8 +64,8 @@ def test_desktop_license_bundle_contains_project_and_lgpl_files(tmp_path: Path) 
     assert (tmp_path / "licenses" / "DESKTOP_SOURCE_OFFER.md").is_file()
 
 
-def test_plain_text_to_rtf_escapes_license_text() -> None:
-    sys.path.insert(0, str(MISC))
+def test_plain_text_to_rtf_escapes_license_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(MISC))
     import gates
 
     document = gates._plain_text_to_rtf("a {b} \\ c\n\u00e9")

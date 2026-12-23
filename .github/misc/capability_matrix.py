@@ -19,6 +19,12 @@ if str(MISC) not in sys.path:
 
 import meta  # noqa: E402
 
+PYPROJECT_FILE = "pyproject.toml"
+EMPTY_EXTENSIONS = "extensions = []"
+PURE_WHEEL_SUFFIX = "-none-any.whl"
+CYTHON_REQUIREMENT_RE = re.compile(r'(?mi)^[ \t]*"cython')
+REQUIRES_OPEN_RE = re.compile(r"^([ \t]*)requires[ \t]*=[ \t]*\[[ \t]*$")
+
 
 def _copy_repo(dest: Path) -> Path:
     ignore = shutil.ignore_patterns(
@@ -99,29 +105,49 @@ def _first_cython_target(repo: Path, import_name: str) -> str:
     return chosen.relative_to(repo).as_posix()
 
 
+def _build_system_bounds(lines: list[str]) -> tuple[int, int] | None:
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == "[build-system]":
+            start = index
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if lines[index].startswith("["):
+            end = index
+            break
+    return start, end
+
+
 def _with_cython_requirement(text: str) -> str:
     """Insert Cython into [build-system].requires without matching a pinned setuptools spec."""
-    section = re.search(r"(?ms)^\[build-system\][ \t]*\n(.*?)(?=^\[|\Z)", text)
-    if section is None:
+    lines = text.splitlines(keepends=True)
+    bounds = _build_system_bounds(lines)
+    if bounds is None:
         raise RuntimeError("pyproject.toml: [build-system] section not found")
-    block = section.group(0)
-    if re.search(r'(?mi)^[ \t]*"cython', block):
+    start, end = bounds
+    block = lines[start:end]
+    if any(CYTHON_REQUIREMENT_RE.match(line) for line in block):
         return text
-
-    def _insert(match: re.Match[str]) -> str:
+    for index, line in enumerate(block):
+        body = line.rstrip("\r\n")
+        match = REQUIRES_OPEN_RE.match(body)
+        if not match:
+            continue
+        newline = line[len(body) :]
         indent = match.group(1)
-        return f'{indent}requires = [\n{indent}  "Cython>=3",'
-
-    updated, count = re.subn(r"(?m)^([ \t]*)requires[ \t]*=[ \t]*\[[ \t]*$", _insert, block, count=1)
-    if count != 1:
-        raise RuntimeError("pyproject.toml: [build-system].requires array not found")
-    return text[: section.start()] + updated + text[section.end() :]
+        updated = list(block)
+        updated[index] = f'{indent}requires = [\n{indent}  "Cython>=3",{newline}'
+        return "".join([*lines[:start], *updated, *lines[end:]])
+    raise RuntimeError("pyproject.toml: [build-system].requires array not found")
 
 
 def _enable_cython_scope(repo: Path) -> None:
     config = meta.load_config(repo)
     target = _first_cython_target(repo, str(config["import_name"]))
-    path = repo / "pyproject.toml"
+    path = repo / PYPROJECT_FILE
     text = path.read_text(encoding="utf-8")
     if "scope = []" not in text:
         raise RuntimeError("pyproject.toml: [tool.pyseed.cython].scope empty list not found")
@@ -134,7 +160,7 @@ def _enable_foreign(repo: Path) -> None:
     config = meta.load_config(repo)
     import_name = str(config["import_name"])
     prefix = f"src/{import_name}"
-    path = repo / "pyproject.toml"
+    path = repo / PYPROJECT_FILE
     text = path.read_text(encoding="utf-8")
     replacement = "\n".join(
         [
@@ -147,9 +173,9 @@ def _enable_foreign(repo: Path) -> None:
             "]",
         ]
     )
-    if "extensions = []" not in text:
+    if EMPTY_EXTENSIONS not in text:
         raise RuntimeError("pyproject.toml: [tool.pyseed.foreign].extensions empty list not found")
-    text = text.replace("extensions = []", replacement, 1)
+    text = text.replace(EMPTY_EXTENSIONS, replacement, 1)
     text = _with_cython_requirement(text)
     path.write_text(text, encoding="utf-8")
 
@@ -163,7 +189,7 @@ def _enable_nested_pyx(repo: Path) -> None:
     (nested / "__init__.py").write_text("", encoding="utf-8")
     (nested / "_tiny.pyx").write_text("def cube(x):\n    return x * x * x\n", encoding="utf-8")
     (nested / "_tiny.pyi").write_text("def cube(x: int) -> int: ...\n", encoding="utf-8")
-    path = repo / "pyproject.toml"
+    path = repo / PYPROJECT_FILE
     text = path.read_text(encoding="utf-8")
     replacement = "\n".join(
         [
@@ -173,9 +199,9 @@ def _enable_nested_pyx(repo: Path) -> None:
             "]",
         ]
     )
-    if "extensions = []" not in text:
+    if EMPTY_EXTENSIONS not in text:
         raise RuntimeError("pyproject.toml: [tool.pyseed.foreign].extensions empty list not found")
-    text = text.replace("extensions = []", replacement, 1)
+    text = text.replace(EMPTY_EXTENSIONS, replacement, 1)
     text = _with_cython_requirement(text)
     path.write_text(text, encoding="utf-8")
 
@@ -214,88 +240,94 @@ def _smoke_native(repo: Path, wheel: Path, import_name: str) -> None:
     )
 
 
+def _expect_pure(wheel: Path, info: dict[str, object]) -> None:
+    names = set(info["names"])  # type: ignore[arg-type]
+    import_name = str(info["import_name"])
+    if not wheel.name.endswith("-py3-none-any.whl"):
+        raise RuntimeError(f"pure wheel unexpected: {wheel.name}")
+    if any(name.startswith(f"{import_name}/gui/") for name in names):
+        raise RuntimeError("pure headless wheel leaked GUI source")
+
+
+def _expect_cython(wheel: Path, info: dict[str, object]) -> None:
+    names = set(info["names"])  # type: ignore[arg-type]
+    config = info["config"]
+    import_name = str(info["import_name"])
+    target = str(config["cython"]["scope"][0])  # type: ignore[index]
+    module_rel = target.removeprefix(f"src/{import_name}/").removesuffix(".py")
+    if wheel.name.endswith(PURE_WHEEL_SUFFIX):
+        raise RuntimeError("Cython scope wheel must be platform-specific")
+    if f"{import_name}/{module_rel}.py" in names:
+        raise RuntimeError("Cythonized source leaked into wheel")
+    if not any(name.startswith(f"{import_name}/{module_rel}") and name.endswith(".so") for name in names):
+        raise RuntimeError("Cython extension missing from wheel")
+
+
+def _expect_foreign(wheel: Path, info: dict[str, object]) -> None:
+    names = set(info["names"])  # type: ignore[arg-type]
+    import_name = str(info["import_name"])
+    if wheel.name.endswith(PURE_WHEEL_SUFFIX):
+        raise RuntimeError("foreign extensions require a platform wheel")
+    if f"{import_name}/_native/_native_c.pyi" not in names or f"{import_name}/_native/_fast.pyi" not in names:
+        raise RuntimeError("foreign extension stubs missing from wheel")
+    if not any(name.startswith(f"{import_name}/_native/_native_c") and name.endswith(".so") for name in names):
+        raise RuntimeError("C extension missing from wheel")
+    if not any(name.startswith(f"{import_name}/_native/_fast") and name.endswith(".so") for name in names):
+        raise RuntimeError("Cython foreign extension missing from wheel")
+
+
+def _expect_nested_pyx(wheel: Path, info: dict[str, object]) -> None:
+    names = set(info["names"])  # type: ignore[arg-type]
+    import_name = str(info["import_name"])
+    if wheel.name.endswith(PURE_WHEEL_SUFFIX):
+        raise RuntimeError("nested pure-pyx extension requires a platform wheel")
+    if f"{import_name}/_native/quick/_tiny.pyi" not in names:
+        raise RuntimeError("nested pure-pyx stub missing from wheel")
+    if f"{import_name}/_native/quick/__init__.py" not in names:
+        raise RuntimeError("nested pure-pyx package __init__.py missing from wheel")
+    if not any(name.startswith(f"{import_name}/_native/quick/_tiny") and name.endswith(".so") for name in names):
+        raise RuntimeError("nested pure-pyx extension missing from wheel")
+
+
+def _foreign_scenario() -> None:
+    work = Path(tempfile.mkdtemp(prefix="scaffold-capability-foreign-"))
+    try:
+        repo = _copy_repo(work / "repo")
+        _enable_foreign(repo)
+        wheel, info = _build_and_install(repo)
+        _expect_foreign(wheel, info)
+        _smoke_native(repo, wheel, str(info["import_name"]))
+        print(f"[capabilities] OK foreign-c-cython: {wheel.name}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _nested_pyx_scenario() -> None:
+    work = Path(tempfile.mkdtemp(prefix="scaffold-capability-nested-pyx-"))
+    try:
+        repo = _copy_repo(work / "repo")
+        _enable_nested_pyx(repo)
+        wheel, info = _build_and_install(repo)
+        _expect_nested_pyx(wheel, info)
+        _smoke_wheel(
+            wheel,
+            f"from {info['import_name']}._native.quick._tiny import cube; assert cube(3) == 27",
+        )
+        print(f"[capabilities] OK nested-pure-pyx: {wheel.name}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(ROOT))
     args = parser.parse_args(argv)
     del args
     try:
-
-        def expect_pure(wheel: Path, info: dict[str, object]) -> None:
-            names = set(info["names"])  # type: ignore[arg-type]
-            import_name = str(info["import_name"])
-            if not wheel.name.endswith("-py3-none-any.whl"):
-                raise RuntimeError(f"pure wheel unexpected: {wheel.name}")
-            if any(name.startswith(f"{import_name}/gui/") for name in names):
-                raise RuntimeError("pure headless wheel leaked GUI source")
-
-        _run_variant("pure-python", lambda repo: None, expect_pure)
-
-        def expect_cython(wheel: Path, info: dict[str, object]) -> None:
-            names = set(info["names"])  # type: ignore[arg-type]
-            config = info["config"]
-            import_name = str(info["import_name"])
-            target = str(config["cython"]["scope"][0])  # type: ignore[index]
-            module_rel = target.removeprefix(f"src/{import_name}/").removesuffix(".py")
-            if wheel.name.endswith("-none-any.whl"):
-                raise RuntimeError("Cython scope wheel must be platform-specific")
-            if f"{import_name}/{module_rel}.py" in names:
-                raise RuntimeError("Cythonized source leaked into wheel")
-            if not any(name.startswith(f"{import_name}/{module_rel}") and name.endswith(".so") for name in names):
-                raise RuntimeError("Cython extension missing from wheel")
-
-        _run_variant("cython-scope", _enable_cython_scope, expect_cython)
-
-        def expect_foreign(wheel: Path, info: dict[str, object]) -> None:
-            names = set(info["names"])  # type: ignore[arg-type]
-            import_name = str(info["import_name"])
-            if wheel.name.endswith("-none-any.whl"):
-                raise RuntimeError("foreign extensions require a platform wheel")
-            if f"{import_name}/_native/_native_c.pyi" not in names or f"{import_name}/_native/_fast.pyi" not in names:
-                raise RuntimeError("foreign extension stubs missing from wheel")
-            if not any(name.startswith(f"{import_name}/_native/_native_c") and name.endswith(".so") for name in names):
-                raise RuntimeError("C extension missing from wheel")
-            if not any(name.startswith(f"{import_name}/_native/_fast") and name.endswith(".so") for name in names):
-                raise RuntimeError("Cython foreign extension missing from wheel")
-
-        work = Path(tempfile.mkdtemp(prefix="scaffold-capability-foreign-"))
-        try:
-            repo = _copy_repo(work / "repo")
-            _enable_foreign(repo)
-            wheel, info = _build_and_install(repo)
-            expect_foreign(wheel, info)
-            _smoke_native(repo, wheel, str(info["import_name"]))
-            print(f"[capabilities] OK foreign-c-cython: {wheel.name}")
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-
-        def expect_nested_pyx(wheel: Path, info: dict[str, object]) -> None:
-            names = set(info["names"])  # type: ignore[arg-type]
-            import_name = str(info["import_name"])
-            if wheel.name.endswith("-none-any.whl"):
-                raise RuntimeError("nested pure-pyx extension requires a platform wheel")
-            if f"{import_name}/_native/quick/_tiny.pyi" not in names:
-                raise RuntimeError("nested pure-pyx stub missing from wheel")
-            if f"{import_name}/_native/quick/__init__.py" not in names:
-                raise RuntimeError("nested pure-pyx package __init__.py missing from wheel")
-            if not any(
-                name.startswith(f"{import_name}/_native/quick/_tiny") and name.endswith(".so") for name in names
-            ):
-                raise RuntimeError("nested pure-pyx extension missing from wheel")
-
-        work = Path(tempfile.mkdtemp(prefix="scaffold-capability-nested-pyx-"))
-        try:
-            repo = _copy_repo(work / "repo")
-            _enable_nested_pyx(repo)
-            wheel, info = _build_and_install(repo)
-            expect_nested_pyx(wheel, info)
-            _smoke_wheel(
-                wheel,
-                f"from {info['import_name']}._native.quick._tiny import cube; assert cube(3) == 27",
-            )
-            print(f"[capabilities] OK nested-pure-pyx: {wheel.name}")
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+        _run_variant("pure-python", lambda repo: None, _expect_pure)
+        _run_variant("cython-scope", _enable_cython_scope, _expect_cython)
+        _foreign_scenario()
+        _nested_pyx_scenario()
         print("[capabilities] OK (pure, cython-scope, foreign-c-cython, nested-pure-pyx)")
         return 0
     except Exception as exc:

@@ -8,28 +8,70 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 MISC = Path(__file__).resolve().parent
 if str(MISC) not in sys.path:
     sys.path.insert(0, str(MISC))
 
 import meta  # noqa: E402
+import path_guard  # noqa: E402
+
+
+def _collect_c_sources(config: dict[str, Any]) -> list[str]:
+    sources: list[str] = []
+    for ext in config["foreign"]["extensions"]:
+        if ext["language"] in {"c", "cpp"}:
+            sources.extend(ext["sources"])
+    return sources
+
+
+def _run_clang_tidy(clang_tidy: str, root: Path, sources: list[str]) -> bool:
+    failed = False
+    for source in sources:
+        done = subprocess.run(
+            [
+                clang_tidy,
+                "--quiet",
+                str(root / source),
+                "--",
+                "-std=c11" if source.endswith(".c") else "-std=c++17",
+            ],
+            check=False,
+        )
+        failed = failed or done.returncode != 0
+    return failed
+
+
+def _run_cppcheck(cppcheck: str, root: Path, sources: list[str]) -> bool:
+    done = subprocess.run(
+        [
+            cppcheck,
+            "--enable=warning,performance,portability",
+            "--error-exitcode=1",
+            "--quiet",
+            *[str(root / source) for source in sources],
+        ],
+        check=False,
+    )
+    return done.returncode != 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(meta.ROOT))
     args = parser.parse_args(argv)
-    root = Path(args.root)
+    try:
+        root = path_guard.confine_repo_path(args.root)
+    except path_guard.UnsafePathError as exc:
+        print(f"[native-lint] error: {exc}", file=sys.stderr)
+        return 2
     try:
         config = meta.load_config(root)
     except meta.ConfigError as exc:
         print(f"[native-lint] error: {exc}", file=sys.stderr)
         return 2
-    sources: list[str] = []
-    for ext in config["foreign"]["extensions"]:
-        if ext["language"] in {"c", "cpp"}:
-            sources.extend(ext["sources"])
+    sources = _collect_c_sources(config)
     if not sources:
         print("[native-lint] OK (no C/C++ foreign sources configured; nothing to scan)")
         return 0
@@ -43,30 +85,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     failed = False
     if clang_tidy:
-        for source in sources:
-            done = subprocess.run(
-                [
-                    clang_tidy,
-                    "--quiet",
-                    str(root / source),
-                    "--",
-                    "-std=c11" if source.endswith(".c") else "-std=c++17",
-                ],
-                check=False,
-            )
-            failed = failed or done.returncode != 0
+        failed = _run_clang_tidy(clang_tidy, root, sources) or failed
     if cppcheck:
-        done = subprocess.run(
-            [
-                cppcheck,
-                "--enable=warning,performance,portability",
-                "--error-exitcode=1",
-                "--quiet",
-                *[str(root / source) for source in sources],
-            ],
-            check=False,
-        )
-        failed = failed or done.returncode != 0
+        failed = _run_cppcheck(cppcheck, root, sources) or failed
     if failed:
         print("[native-lint] FAIL", file=sys.stderr)
         return 1

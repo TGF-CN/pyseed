@@ -38,6 +38,13 @@ MANIFEST = ROOT / ".github/project/scaffold.json"
 PATTERNS_FILE = ".github/misc/scaffold-paths.txt"
 BASELINE = ROOT / ".github/project/scaffold-baseline"
 README_NAME = "README.md"
+FIXTURE_A = "a.txt"
+FIXTURE_B = "b.txt"
+FIXTURE_PATCH = "p.patch"
+FIXTURE_PATCHES_PATCH = "patches/p.patch"
+FIXTURE_PATCHES_README = "patches/README.md"
+FIXTURE_PATCH_BODY = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n alpha\n+shown\n"
+PATCH_PATH_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
 
 
 def sha256(path: Path) -> str:
@@ -158,19 +165,29 @@ def _template_text_problems(local: Path, manifest: dict[str, Any]) -> list[str]:
     return problems
 
 
+def _local_patch_file(root: Path, rel: str) -> Path | None:
+    if not PATCH_PATH_RE.fullmatch(rel) or rel.startswith("/") or ".." in rel.split("/"):
+        return None
+    candidate = (root / rel).resolve()
+    if not candidate.is_relative_to(root):
+        return None
+    return candidate
+
+
 def undo_patch(local: Path, patch_rel: str) -> tuple[Path | None, str | None]:
-    patch_file = Path(local) / patch_rel
+    local_root = Path(local).resolve()
+    patch_file = local_root / patch_rel
     if not patch_file.is_file():
         return None, f"G6 {patch_rel}: tolerated entries name a patch that is not in the tree"
     rels = re.findall(r"^--- a/(.+)$", patch_file.read_text(encoding="utf-8"), re.M)
     if not rels:
         return None, f"G6 {patch_rel}: the patch carries no file sections"
-    work = Path(tempfile.mkdtemp(prefix="scaffold-undo-"))
+    work = Path(tempfile.mkdtemp(prefix="scaffold-undo-")).resolve()
     for rel in rels:
-        src = Path(local) / rel
-        if not src.is_file():
-            return None, f"G6 {rel}: named by {patch_rel} but missing locally"
-        target = work / rel
+        src = _local_patch_file(local_root, rel)
+        target = _local_patch_file(work, rel)
+        if src is None or target is None or not src.is_file():
+            return None, f"G6 {patch_rel}: hunk path {rel!r} is not a confined local file"
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, target)
     done = subprocess.run(
@@ -251,18 +268,9 @@ def pin_matches_patch(local: Path, tolerated: dict[str, dict[str, Any]]) -> list
     return problems
 
 
-def audit(local: Path, upstream: Path, manifest: dict[str, Any]) -> list[str]:
-    """Apply G1-G7 to a (local, upstream) pair and return problem strings."""
-    problems: list[str] = []
-    patterns = load_patterns(upstream)
-    checked = manifest.get("checked") or {}
-    tolerated_entries = manifest.get("tolerated") or []
-    if not isinstance(checked, dict):
-        return ["checked: expected a mapping"]
-    if not isinstance(tolerated_entries, list):
-        return ["tolerated: expected a list"]
+def _collect_tolerated(entries: list[Any], problems: list[str]) -> dict[str, dict[str, Any]]:
     tolerated: dict[str, dict[str, Any]] = {}
-    for entry in tolerated_entries:
+    for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
             problems.append("tolerated: every entry must be a table with a string path")
             continue
@@ -270,10 +278,16 @@ def audit(local: Path, upstream: Path, manifest: dict[str, Any]) -> list[str]:
         if path in tolerated:
             problems.append(f"G2 {path}: duplicate tolerated entry")
         tolerated[path] = entry
+    return tolerated
 
-    up_surface = surface(upstream, patterns)
-    local_surface = surface(local, patterns)
 
+def _check_checked_files(
+    checked: dict[str, Any],
+    tolerated: dict[str, dict[str, Any]],
+    local: Path,
+    upstream: Path,
+    problems: list[str],
+) -> None:
     for rel, expected in sorted(checked.items()):
         actual_path = Path(local) / rel
         if not actual_path.is_file():
@@ -292,6 +306,14 @@ def audit(local: Path, upstream: Path, manifest: dict[str, Any]) -> list[str]:
         if rel not in tolerated:
             problems.append(f"G1 {rel}: differs from upstream and is not tolerated")
 
+
+def _check_tolerated_entries(
+    tolerated: dict[str, dict[str, Any]],
+    checked: dict[str, Any],
+    local: Path,
+    upstream: Path,
+    problems: list[str],
+) -> None:
     for rel, entry in sorted(tolerated.items()):
         if rel not in checked:
             problems.append(f"G3 {rel}: tolerated but not in the checked set")
@@ -306,6 +328,23 @@ def audit(local: Path, upstream: Path, manifest: dict[str, Any]) -> list[str]:
         elif upstream_path.is_file() and local_path.read_bytes() == upstream_path.read_bytes():
             problems.append(f"G2 {rel}: tolerated but identical to upstream (stale entry)")
 
+
+def audit(local: Path, upstream: Path, manifest: dict[str, Any]) -> list[str]:
+    """Apply G1-G7 to a (local, upstream) pair and return problem strings."""
+    problems: list[str] = []
+    patterns = load_patterns(upstream)
+    checked = manifest.get("checked") or {}
+    tolerated_entries = manifest.get("tolerated") or []
+    if not isinstance(checked, dict):
+        return ["checked: expected a mapping"]
+    if not isinstance(tolerated_entries, list):
+        return ["tolerated: expected a list"]
+    tolerated = _collect_tolerated(tolerated_entries, problems)
+
+    up_surface = surface(upstream, patterns)
+    local_surface = surface(local, patterns)
+    _check_checked_files(checked, tolerated, local, upstream, problems)
+    _check_tolerated_entries(tolerated, checked, local, upstream, problems)
     for rel in sorted(local_surface - set(checked) - set(tolerated)):
         marker = "" if rel in up_surface else " (not in the pinned release)"
         problems.append(f"G3 {rel}: on the template surface but not in checked{marker}")
@@ -373,7 +412,7 @@ def selftest() -> int:
         lo = work / "lo"
         (up / ".github/misc").mkdir(parents=True)
         (up / ".github/misc/scaffold-paths.txt").write_text("*.txt\n", encoding="utf-8")
-        for name, body in (("a.txt", "alpha\n"), ("b.txt", "beta\n")):
+        for name, body in ((FIXTURE_A, "alpha\n"), (FIXTURE_B, "beta\n")):
             (up / name).write_text(body, encoding="utf-8")
         shutil.copytree(up, lo)
         manifest: dict[str, Any] = {
@@ -392,7 +431,7 @@ def selftest() -> int:
     cases.append(("clean tree passes", clean, None))
 
     def g1(up, lo, manifest):
-        (lo / "a.txt").write_text("ALPHA\n", encoding="utf-8")
+        (lo / FIXTURE_A).write_text("ALPHA\n", encoding="utf-8")
 
     cases.append(
         (
@@ -403,7 +442,7 @@ def selftest() -> int:
     )
 
     def g2_stale(up, lo, manifest):
-        manifest["tolerated"] = [{"path": "b.txt", "why": "w", "exit": "e", "patch": "p.patch"}]
+        manifest["tolerated"] = [{"path": FIXTURE_B, "why": "w", "exit": "e", "patch": FIXTURE_PATCH}]
         manifest["tolerance_budget"] = 1
 
     cases.append(
@@ -426,14 +465,14 @@ def selftest() -> int:
     )
 
     def g4(up, lo, manifest):
-        (lo / "a.txt").write_text("ALPHA\n", encoding="utf-8")
-        (lo / "b.txt").write_text("BETA\n", encoding="utf-8")
+        (lo / FIXTURE_A).write_text("ALPHA\n", encoding="utf-8")
+        (lo / FIXTURE_B).write_text("BETA\n", encoding="utf-8")
         manifest["tolerated"] = [
-            {"path": "a.txt", "why": "w", "exit": "e", "patch": "p.patch"},
-            {"path": "b.txt", "why": "w", "exit": "e", "patch": "p.patch"},
+            {"path": FIXTURE_A, "why": "w", "exit": "e", "patch": FIXTURE_PATCH},
+            {"path": FIXTURE_B, "why": "w", "exit": "e", "patch": FIXTURE_PATCH},
         ]
         manifest["tolerance_budget"] = 1
-        (lo / "p.patch").write_text("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-alpha\n+ALPHA\n", encoding="utf-8")
+        (lo / FIXTURE_PATCH).write_text("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-alpha\n+ALPHA\n", encoding="utf-8")
 
     cases.append(("G4 budget breach is red", g4, "G4 tolerated grew to 2 > budget 1"))
 
@@ -450,13 +489,11 @@ def selftest() -> int:
     cases.append(("G5 unchanged template text is green", g5_ok, None))
 
     def g6_partial(up, lo, manifest):
-        (lo / "a.txt").write_text("alpha\nshown\nhidden\n", encoding="utf-8")
-        (lo / "p.patch").write_text("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n alpha\n+shown\n", encoding="utf-8")
+        (lo / FIXTURE_A).write_text("alpha\nshown\nhidden\n", encoding="utf-8")
+        (lo / FIXTURE_PATCH).write_text(FIXTURE_PATCH_BODY, encoding="utf-8")
         (lo / "patches").mkdir()
-        (lo / "patches/p.patch").write_text(
-            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n alpha\n+shown\n", encoding="utf-8"
-        )
-        manifest["tolerated"] = [{"path": "a.txt", "why": "w", "exit": "e", "patch": "patches/p.patch"}]
+        (lo / FIXTURE_PATCHES_PATCH).write_text(FIXTURE_PATCH_BODY, encoding="utf-8")
+        manifest["tolerated"] = [{"path": FIXTURE_A, "why": "w", "exit": "e", "patch": FIXTURE_PATCHES_PATCH}]
         manifest["tolerance_budget"] = 1
 
     cases.append(
@@ -468,33 +505,31 @@ def selftest() -> int:
     )
 
     def g6_complete(up, lo, manifest):
-        (lo / "a.txt").write_text("alpha\nshown\n", encoding="utf-8")
+        (lo / FIXTURE_A).write_text("alpha\nshown\n", encoding="utf-8")
         (lo / "patches").mkdir()
-        (lo / "patches/p.patch").write_text(
-            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n alpha\n+shown\n", encoding="utf-8"
-        )
-        md5 = hashlib.md5((lo / "patches/p.patch").read_bytes(), usedforsecurity=False).hexdigest()[:8]
-        (lo / "patches/README.md").write_text(
+        (lo / FIXTURE_PATCHES_PATCH).write_text(FIXTURE_PATCH_BODY, encoding="utf-8")
+        md5 = hashlib.md5((lo / FIXTURE_PATCHES_PATCH).read_bytes(), usedforsecurity=False).hexdigest()[:8]
+        (lo / FIXTURE_PATCHES_README).write_text(
             f"> **Revision.** This document describes the patch as of `md5={md5}`.\n",
             encoding="utf-8",
         )
-        manifest["tolerated"] = [{"path": "a.txt", "why": "w", "exit": "e", "patch": "patches/p.patch"}]
+        manifest["tolerated"] = [{"path": FIXTURE_A, "why": "w", "exit": "e", "patch": FIXTURE_PATCHES_PATCH}]
         manifest["tolerance_budget"] = 1
 
     cases.append(("G6 complete patch is green", g6_complete, None))
 
     def g6_undescribed(up, lo, manifest):
-        (lo / "b.txt").write_text("beta\nshown\n", encoding="utf-8")
+        (lo / FIXTURE_B).write_text("beta\nshown\n", encoding="utf-8")
         (lo / "patches").mkdir()
-        (lo / "patches/p.patch").write_text(
+        (lo / FIXTURE_PATCHES_PATCH).write_text(
             "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1,2 @@\n beta\n+shown\n", encoding="utf-8"
         )
-        md5 = hashlib.md5((lo / "patches/p.patch").read_bytes(), usedforsecurity=False).hexdigest()[:8]
-        (lo / "patches/README.md").write_text(
+        md5 = hashlib.md5((lo / FIXTURE_PATCHES_PATCH).read_bytes(), usedforsecurity=False).hexdigest()[:8]
+        (lo / FIXTURE_PATCHES_README).write_text(
             f"> **Revision.** This document describes the patch as of `md5={md5}`.\n",
             encoding="utf-8",
         )
-        manifest["tolerated"] = [{"path": "a.txt", "why": "w", "exit": "e", "patch": "patches/p.patch"}]
+        manifest["tolerated"] = [{"path": FIXTURE_A, "why": "w", "exit": "e", "patch": FIXTURE_PATCHES_PATCH}]
         manifest["tolerance_budget"] = 1
 
     cases.append(
@@ -506,16 +541,14 @@ def selftest() -> int:
     )
 
     def g7_bad(up, lo, manifest):
-        (lo / "a.txt").write_text("alpha\nshown\n", encoding="utf-8")
+        (lo / FIXTURE_A).write_text("alpha\nshown\n", encoding="utf-8")
         (lo / "patches").mkdir()
-        (lo / "patches/p.patch").write_text(
-            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n alpha\n+shown\n", encoding="utf-8"
-        )
-        (lo / "patches/README.md").write_text(
+        (lo / FIXTURE_PATCHES_PATCH).write_text(FIXTURE_PATCH_BODY, encoding="utf-8")
+        (lo / FIXTURE_PATCHES_README).write_text(
             "> **Revision.** This document describes the patch as of `md5=00000000`.\n",
             encoding="utf-8",
         )
-        manifest["tolerated"] = [{"path": "a.txt", "why": "w", "exit": "e", "patch": "patches/p.patch"}]
+        manifest["tolerated"] = [{"path": FIXTURE_A, "why": "w", "exit": "e", "patch": FIXTURE_PATCHES_PATCH}]
         manifest["tolerance_budget"] = 1
 
     cases.append(("G7 wrong revision pin is red", g7_bad, "G7 patches/README.md: pinned md5=00000000"))
@@ -541,6 +574,46 @@ def selftest() -> int:
     return 0
 
 
+def _print_problems(prefix: str, problems: list[str]) -> None:
+    for line in problems:
+        print(f"{prefix}{line}")
+
+
+def _print_contract(config: dict[str, Any], manifest: dict[str, Any]) -> None:
+    tag = config.get("scaffold", "")
+    print(
+        f"scaffold {tag}: {len(manifest.get('checked', {}))} checked, "
+        f"{len(manifest.get('tolerated', []))} tolerated "
+        f"(budget {manifest.get('tolerance_budget', 0)})"
+    )
+    for entry in manifest.get("tolerated", []):
+        print(f"  {entry.get('path', '?')}: {entry.get('why', '')}")
+
+
+def _audit_downstream(config: dict[str, Any], manifest: dict[str, Any], *, pin_requested: bool) -> int:
+    tag = str(config.get("scaffold", "")).strip()
+    if not tag:
+        print("[scaffold_gate] error: [tool.pyseed].scaffold is empty", file=sys.stderr)
+        return 2
+    try:
+        upstream = fetch_upstream(tag, str(config.get("template_repository", "")))
+    except Exception as exc:
+        print(f"[scaffold_gate] error: {exc}", file=sys.stderr)
+        return 2
+    if pin_requested:
+        manifest = pin(upstream, MANIFEST)
+    problems = audit(ROOT, upstream, manifest)
+    if problems:
+        _print_problems("::error:: ", problems)
+        print(f"[scaffold_gate] FAIL ({len(problems)} problem(s))", file=sys.stderr)
+        return 1
+    print(
+        f"[scaffold_gate] OK ({len(manifest.get('checked', {}))} file(s) match v{tag}, "
+        f"{len(manifest.get('tolerated', []))} declared fork(s))"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pin", action="store_true", help="regenerate checked from the pinned upstream tree")
@@ -559,14 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.list:
-        tag = config.get("scaffold", "")
-        print(
-            f"scaffold {tag}: {len(manifest.get('checked', {}))} checked, "
-            f"{len(manifest.get('tolerated', []))} tolerated "
-            f"(budget {manifest.get('tolerance_budget', 0)})"
-        )
-        for entry in manifest.get("tolerated", []):
-            print(f"  {entry.get('path', '?')}: {entry.get('why', '')}")
+        _print_contract(config, manifest)
 
     if config.get("is_template") and args.pin:
         manifest = pin(ROOT, MANIFEST)
@@ -574,8 +640,7 @@ def main(argv: list[str] | None = None) -> int:
 
     template_issues = _template_text_problems(ROOT, manifest)
     if template_issues:
-        for line in template_issues:
-            print(f"::error:: {line}")
+        _print_problems("::error:: ", template_issues)
         print(
             f"[scaffold_gate] FAIL ({len(template_issues)} template_text problem(s))",
             file=sys.stderr,
@@ -586,29 +651,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[scaffold_gate] template repository: upstream comparison skipped (template mode); template_text pins OK")
         return 0
 
-    tag = str(config.get("scaffold", "")).strip()
-    if not tag:
-        print("[scaffold_gate] error: [tool.pyseed].scaffold is empty", file=sys.stderr)
-        return 2
-    try:
-        upstream = fetch_upstream(tag, str(config.get("template_repository", "")))
-    except Exception as exc:
-        print(f"[scaffold_gate] error: {exc}", file=sys.stderr)
-        return 2
-
-    if args.pin:
-        manifest = pin(upstream, MANIFEST)
-    problems = audit(ROOT, upstream, manifest)
-    if problems:
-        for line in problems:
-            print(f"::error:: {line}")
-        print(f"[scaffold_gate] FAIL ({len(problems)} problem(s))", file=sys.stderr)
-        return 1
-    print(
-        f"[scaffold_gate] OK ({len(manifest.get('checked', {}))} file(s) match v{tag}, "
-        f"{len(manifest.get('tolerated', []))} declared fork(s))"
-    )
-    return 0
+    return _audit_downstream(config, manifest, pin_requested=args.pin)
 
 
 if __name__ == "__main__":

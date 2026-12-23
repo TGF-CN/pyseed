@@ -9,9 +9,12 @@ import io
 import os
 import platform
 import stat
+import sys
 import tarfile
 import urllib.request
 from pathlib import Path
+
+import path_guard
 
 VERSION = "8.30.1"
 SHA256 = {
@@ -41,7 +44,11 @@ def main() -> int:
     if actual != expected:
         print(f"[install_gitleaks] checksum mismatch: expected {expected}, got {actual}")
         return 1
-    outdir = Path(args.outdir)
+    try:
+        outdir = path_guard.confine_repo_path(args.outdir)
+    except path_guard.UnsafePathError as exc:
+        print(f"[install_gitleaks] error: {exc}", file=sys.stderr)
+        return 2
     outdir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
         member = archive.getmember("gitleaks")

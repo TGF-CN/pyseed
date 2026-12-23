@@ -71,11 +71,21 @@ def _wheel_dist_name(config: dict[str, Any]) -> str:
 
 
 def _normalize_version(version: str) -> str:
-    return re.sub(r"[^\w\d.+!-]+", "_", version)
+    return re.sub(r"[^\w.+!-]+", "_", version)
 
 
 def _has_native(config: dict[str, Any]) -> bool:
     return bool(config["cython"]["scope"]) or bool(config["foreign"]["extensions"])
+
+
+def _gui_part_skipped(rel_parts: tuple[str, ...], desktop: bool, web: bool) -> bool:
+    if not desktop and not web:
+        return True
+    if len(rel_parts) < 2:
+        return False
+    if rel_parts[1] == "desktop" and not desktop:
+        return True
+    return rel_parts[1] == "web" and not web
 
 
 def _wheel_skip_parts(rel_parts: tuple[str, ...], config: dict[str, Any]) -> bool:
@@ -84,13 +94,7 @@ def _wheel_skip_parts(rel_parts: tuple[str, ...], config: dict[str, Any]) -> boo
     if rel_parts and rel_parts[0] == "gui":
         desktop = bool(config["gui"]["desktop"])
         web = bool(config["gui"]["web"])
-        if not desktop and not web:
-            return True
-        if len(rel_parts) >= 2:
-            if rel_parts[1] == "desktop" and not desktop:
-                return True
-            if rel_parts[1] == "web" and not web:
-                return True
+        return _gui_part_skipped(rel_parts, desktop, web)
     return False
 
 
@@ -120,27 +124,26 @@ def _readme_info(pyproject: dict[str, Any], root: Path) -> tuple[str, str]:
     return path.read_text(encoding="utf-8"), str(content_type)
 
 
-def _metadata_text(config: dict[str, Any]) -> str:
-    pyproject = meta.load_pyproject(ROOT)
-    project = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
-    lines = [
-        "Metadata-Version: 2.4",
-        f"Name: {config['project']['name']}",
-        f"Version: {config['project']['version']}",
-    ]
-    description = project.get("description")
-    if description:
-        lines.append(f"Summary: {description}")
-    authors = project.get("authors")
-    if isinstance(authors, list) and authors:
-        rendered = []
-        for author in authors:
-            if isinstance(author, dict):
-                name = str(author.get("name", "")).strip()
-                email = str(author.get("email", "")).strip()
-                rendered.append(f"{name} <{email}>" if name and email else (email or name))
-        if any(rendered):
-            lines.append(f"Author-email: {', '.join(item for item in rendered if item)}")
+def _author_email_line(authors: Any) -> str | None:
+    if not isinstance(authors, list) or not authors:
+        return None
+    rendered: list[str] = []
+    for author in authors:
+        if not isinstance(author, dict):
+            continue
+        name = str(author.get("name", "")).strip()
+        email = str(author.get("email", "")).strip()
+        if name and email:
+            rendered.append(f"{name} <{email}>")
+        elif email or name:
+            rendered.append(email or name)
+    if not any(rendered):
+        return None
+    return f"Author-email: {', '.join(item for item in rendered if item)}"
+
+
+def _project_optional_lines(project: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
     license_value = project.get("license")
     if isinstance(license_value, str) and license_value:
         lines.append(f"License-Expression: {license_value}")
@@ -157,7 +160,11 @@ def _metadata_text(config: dict[str, Any]) -> str:
         lines.append(f"Project-URL: {label}, {url}")
     for dep in project.get("dependencies") or []:
         lines.append(f"Requires-Dist: {dep}")
-    extras = project.get("optional-dependencies") if isinstance(project.get("optional-dependencies"), dict) else {}
+    return lines
+
+
+def _extra_requirement_lines(extras: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
     for extra, deps in extras.items():
         lines.append(f"Provides-Extra: {extra}")
         for dep in deps:
@@ -167,6 +174,26 @@ def _metadata_text(config: dict[str, Any]) -> str:
                 lines.append(f'Requires-Dist: {base.strip()}; ({marker.strip()}) and extra == "{extra}"')
             else:
                 lines.append(f'Requires-Dist: {dep_text}; extra == "{extra}"')
+    return lines
+
+
+def _metadata_text(config: dict[str, Any]) -> str:
+    pyproject = meta.load_pyproject(ROOT)
+    project = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
+    lines = [
+        "Metadata-Version: 2.4",
+        f"Name: {config['project']['name']}",
+        f"Version: {config['project']['version']}",
+    ]
+    description = project.get("description")
+    if description:
+        lines.append(f"Summary: {description}")
+    author_line = _author_email_line(project.get("authors"))
+    if author_line:
+        lines.append(author_line)
+    lines.extend(_project_optional_lines(project))
+    extras = project.get("optional-dependencies") if isinstance(project.get("optional-dependencies"), dict) else {}
+    lines.extend(_extra_requirement_lines(extras))
     for license_file in project.get("license-files") or []:
         lines.append(f"License-File: {license_file}")
     body, content_type = _readme_info(pyproject, ROOT)
@@ -245,81 +272,116 @@ def _expand_cython_scope(config: dict[str, Any]) -> list[tuple[Path, str]]:
     return matched
 
 
+def _cython_scope_extensions(config: dict[str, Any]) -> list[Any]:
+    cython_entries = _expand_cython_scope(config)
+    if not cython_entries:
+        return []
+    if importlib.util.find_spec("Cython") is None:
+        raise RuntimeError("cython.scope is non-empty but Cython is not installed in the build environment")
+    from setuptools import Extension
+
+    return [Extension(module, [str(path)]) for path, module in cython_entries]
+
+
+def _fortran_extension(
+    entry: dict[str, Any],
+    module: str,
+    sources: list[str],
+    headers: list[str],
+    include_dirs: list[str],
+    work: Path,
+) -> Any:
+    from setuptools import Extension
+
+    fortran = shutil.which("gfortran")
+    if fortran is None:
+        raise RuntimeError("foreign fortran extension configured but gfortran is not available")
+    objects: list[str] = []
+    for index, source in enumerate(sources):
+        obj = work / f"fortran_{index}.o"
+        done = subprocess.run(
+            [fortran, "-fPIC", "-c", source, "-o", str(obj)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if done.returncode != 0:
+            raise RuntimeError(f"gfortran failed for {source}: {done.stderr.strip()}")
+        objects.append(str(obj))
+    if not headers:
+        raise RuntimeError("foreign fortran extension needs a C shim header/source declared")
+    c_sources = [str(ROOT / item) for item in entry["headers"] if item.endswith((".c", ".cc", ".cpp"))]
+    if not c_sources:
+        raise RuntimeError("foreign fortran extension needs at least one C shim source")
+    return Extension(
+        module,
+        c_sources,
+        include_dirs=include_dirs,
+        extra_objects=objects,
+        depends=headers,
+    )
+
+
+def _foreign_extension(entry: dict[str, Any], work: Path) -> tuple[str, Any]:
+    from setuptools import Extension
+
+    module = entry["module"]
+    language = entry["language"]
+    sources = [str(ROOT / item) for item in entry["sources"]]
+    headers = [str(ROOT / item) for item in entry.get("headers", [])]
+    include_dirs = sorted({str(Path(item).parent) for item in [*sources, *headers]})
+    if language == "cython":
+        if importlib.util.find_spec("Cython") is None:
+            raise RuntimeError("foreign cython extension configured but Cython is not installed")
+        return "cython", Extension(module, sources, include_dirs=include_dirs, depends=headers)
+    if language in {"c", "cpp"}:
+        return (
+            "plain",
+            Extension(
+                module,
+                sources,
+                include_dirs=include_dirs,
+                depends=headers,
+                language="c++" if language == "cpp" else None,
+            ),
+        )
+    if language == "fortran":
+        return "plain", _fortran_extension(entry, module, sources, headers, include_dirs, work)
+    # pragma: no cover - meta validation rejects unknown languages
+    raise RuntimeError(f"unsupported foreign extension language: {language}")
+
+
+def _copy_built_extensions(build_lib: Path, staging: Path) -> list[str]:
+    compiled: list[str] = []
+    for path in sorted(build_lib.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(build_lib)
+        target = staging / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        compiled.append(rel.as_posix())
+    return compiled
+
+
 def _build_native_extensions(config: dict[str, Any], staging: Path, work: Path) -> list[str]:
     import setuptools  # noqa: F401
-    from setuptools import Distribution, Extension
+    from setuptools import Distribution
     from setuptools.command.build_ext import build_ext
 
-    cython_entries = _expand_cython_scope(config)
-    cython_exts: list[Any] = []
+    cython_exts: list[Any] = _cython_scope_extensions(config)
     plain_exts: list[Any] = []
-    compiled: list[str] = []
-
-    if cython_entries:
-        if importlib.util.find_spec("Cython") is None:
-            raise RuntimeError("cython.scope is non-empty but Cython is not installed in the build environment")
-        from Cython.Build import cythonize
-
-        for path, module in cython_entries:
-            cython_exts.append(Extension(module, [str(path)]))
-
     for entry in config["foreign"]["extensions"]:
-        module = entry["module"]
-        language = entry["language"]
-        sources = [str(ROOT / item) for item in entry["sources"]]
-        headers = [str(ROOT / item) for item in entry.get("headers", [])]
-        include_dirs = sorted({str(Path(item).parent) for item in [*sources, *headers]})
-        if language == "cython":
-            if importlib.util.find_spec("Cython") is None:
-                raise RuntimeError("foreign cython extension configured but Cython is not installed")
-            from Cython.Build import cythonize
-
-            cython_exts.append(Extension(module, sources, include_dirs=include_dirs, depends=headers))
-        elif language in {"c", "cpp"}:
-            plain_exts.append(
-                Extension(
-                    module,
-                    sources,
-                    include_dirs=include_dirs,
-                    depends=headers,
-                    language="c++" if language == "cpp" else None,
-                )
-            )
-        elif language == "fortran":
-            fortran = shutil.which("gfortran")
-            if fortran is None:
-                raise RuntimeError("foreign fortran extension configured but gfortran is not available")
-            objects: list[str] = []
-            for index, source in enumerate(sources):
-                obj = work / f"fortran_{index}.o"
-                done = subprocess.run(
-                    [fortran, "-fPIC", "-c", source, "-o", str(obj)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if done.returncode != 0:
-                    raise RuntimeError(f"gfortran failed for {source}: {done.stderr.strip()}")
-                objects.append(str(obj))
-            if not headers:
-                raise RuntimeError("foreign fortran extension needs a C shim header/source declared")
-            c_sources = [str(ROOT / item) for item in entry["headers"] if item.endswith((".c", ".cc", ".cpp"))]
-            if not c_sources:
-                raise RuntimeError("foreign fortran extension needs at least one C shim source")
-            plain_exts.append(
-                Extension(
-                    module,
-                    c_sources,
-                    include_dirs=include_dirs,
-                    extra_objects=objects,
-                    depends=headers,
-                )
-            )
-        else:  # pragma: no cover - meta validation rejects unknown languages
-            raise RuntimeError(f"unsupported foreign extension language: {language}")
+        kind, extension = _foreign_extension(entry, work)
+        if kind == "cython":
+            cython_exts.append(extension)
+        else:
+            plain_exts.append(extension)
 
     all_exts: list[Any] = []
     if cython_exts:
+        from Cython.Build import cythonize
+
         cython_build = work / "cython"
         cython_build.mkdir(parents=True, exist_ok=True)
         all_exts.extend(
@@ -333,7 +395,7 @@ def _build_native_extensions(config: dict[str, Any], staging: Path, work: Path) 
         )
     all_exts.extend(plain_exts)
     if not all_exts:
-        return compiled
+        return []
     build_lib = work / "lib"
     build_temp = work / "temp"
     build_lib.mkdir(parents=True, exist_ok=True)
@@ -345,15 +407,7 @@ def _build_native_extensions(config: dict[str, Any], staging: Path, work: Path) 
     cmd.inplace = False
     cmd.ensure_finalized()
     cmd.run()
-    for path in sorted(build_lib.rglob("*")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(build_lib)
-        target = staging / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
-        compiled.append(rel.as_posix())
-    return compiled
+    return _copy_built_extensions(build_lib, staging)
 
 
 def _stage_package(config: dict[str, Any], staging: Path) -> list[str]:

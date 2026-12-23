@@ -16,7 +16,8 @@ if (!existsSync(cli)) {
 
 function repositoryUrl() {
   let remote = "";
-  const git = process.platform === "win32" ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/usr/bin/git";
+  const git =
+    process.platform === "win32" ? String.raw`C:\Program Files\Git\cmd\git.exe` : "/usr/bin/git";
   try {
     remote = execFileSync(git, ["config", "--get", "remote.origin.url"], {
       cwd: root,

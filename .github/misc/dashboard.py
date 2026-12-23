@@ -13,6 +13,7 @@ MISC = Path(__file__).resolve().parent
 if str(MISC) not in sys.path:
     sys.path.insert(0, str(MISC))
 
+import path_guard  # noqa: E402
 import triggers  # noqa: E402
 
 
@@ -65,7 +66,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--results", required=True, help="comma-separated name=result pairs")
     parser.add_argument("--summary-path", default=os.environ.get("GITHUB_STEP_SUMMARY", ""))
     args = parser.parse_args(argv)
-    path = Path(args.decisions)
+    try:
+        path = path_guard.confine_repo_path(args.decisions)
+        summary_path = path_guard.confine_github_file_path(args.summary_path) if args.summary_path else None
+    except path_guard.UnsafePathError as exc:
+        print(f"[dashboard] error: {exc}", file=sys.stderr)
+        return 2
     if path.is_file():
         decisions = json.loads(path.read_text(encoding="utf-8"))
     else:
@@ -80,8 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     results = _parse_results(args.results)
     text = render(decisions, results)
     print(text)
-    if args.summary_path:
-        with Path(args.summary_path).open("a", encoding="utf-8") as handle:
+    if summary_path is not None:
+        with summary_path.open("a", encoding="utf-8") as handle:
             handle.write(text + "\n")
     failures = [name for name, status in results.items() if status not in {"success", "skipped", "cancelled"}]
     if failures:

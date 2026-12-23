@@ -17,10 +17,12 @@ if str(MISC) not in sys.path:
 
 import ci_messages  # noqa: E402
 import meta  # noqa: E402
+import path_guard  # noqa: E402
 
 GITMOJI_PATH = MISC / "gitmoji.json"
 HEADER_RE = re.compile(r"^(?P<type>\w*)(?:\((?P<scope>[^)]*)\))?!?: (?P<subject>.*)$")
 TOKEN_RE = re.compile(r"^:[a-z0-9_+-]+:$")
+REQUIRED_LINES = ("build", "tests", "security_scan")
 
 
 def _load_gitmoji(path: Path = GITMOJI_PATH) -> dict[str, object]:
@@ -65,13 +67,40 @@ def _event_payload(event_path: str | None = None) -> dict[str, object]:
     if not raw_path or any(char in raw_path for char in ("\x00", "\n", "\r")):
         return {}
     try:
-        payload_path = Path(raw_path).expanduser().resolve()
+        payload_path = path_guard.confine_github_file_path(raw_path)
         if not payload_path.is_file():
             return {}
         loaded = json.loads(payload_path.read_text(encoding="utf-8"))
     except (OSError, RuntimeError, ValueError):
         return {}
     return loaded if isinstance(loaded, dict) else {}
+
+
+def _repository_full_name(event: dict[str, object]) -> str:
+    repository = event.get("repository")
+    if not isinstance(repository, dict):
+        return ""
+    return str(repository.get("full_name") or "")
+
+
+def _is_upstream_repo(template_repo: str, full_name: str) -> bool:
+    return bool(template_repo and full_name and full_name.lower() == template_repo.lower())
+
+
+def _bootstrap_dispatch(package_name: str, import_name: str, full_name: str) -> tuple[bool, str, str | None]:
+    if package_name or import_name:
+        detail = f"{package_name or '-'} / {import_name or '-'}"
+        return True, f"explicit workflow_dispatch override ({detail})", full_name
+    return False, "skipped: no workflow_dispatch package_name/import_name override", None
+
+
+def _bootstrap_push(event: dict[str, object], full_name: str) -> tuple[bool, str, str | None]:
+    created = bool(event.get("created"))
+    before = str(event.get("before") or "")
+    zero_before = bool(before) and set(before) == {"0"}
+    if created or zero_before:
+        return True, f"template initial push (created={created}, zero-before={zero_before})", full_name
+    return False, "skipped: event is not a template initial push (created/before guard)", None
 
 
 def _bootstrap_decision(
@@ -84,60 +113,34 @@ def _bootstrap_decision(
 ) -> tuple[bool, str, str | None]:
     if not config.get("is_template", False):
         return False, "skipped: project is already initialized (is_template=false)", None
-    repository = event.get("repository") if isinstance(event.get("repository"), dict) else {}
-    full_name = str(repository.get("full_name") or "") if isinstance(repository, dict) else ""
+    full_name = _repository_full_name(event)
     template_repo = str(config.get("template_repository") or "")
-    if template_repo and full_name and full_name.lower() == template_repo.lower():
+    if _is_upstream_repo(template_repo, full_name):
         return False, "skipped: upstream template repository (refusing to rewrite template identity)", full_name
     if event_name == "workflow_dispatch":
-        if package_name or import_name:
-            detail = f"{package_name or '-'} / {import_name or '-'}"
-            return True, f"explicit workflow_dispatch override ({detail})", full_name
-        return False, "skipped: no workflow_dispatch package_name/import_name override", None
+        return _bootstrap_dispatch(package_name, import_name, full_name)
     if event_name == "push":
-        created = bool(event.get("created"))
-        before = str(event.get("before") or "")
-        zero_before = bool(before) and set(before) == {"0"}
-        if created or zero_before:
-            return True, f"template initial push (created={created}, zero-before={zero_before})", full_name
-        return False, "skipped: event is not a template initial push (created/before guard)", None
+        return _bootstrap_push(event, full_name)
     return False, "skipped: bootstrap requires push or workflow_dispatch", None
 
 
-def compute_decisions(
-    root: Path = ROOT,
-    *,
-    messages: list[str] | None = None,
-    event_name: str | None = None,
-    event_path: str | None = None,
-    event: dict[str, object] | None = None,
-    package_name: str = "",
-    import_name: str = "",
-) -> dict[str, object]:
-    config = meta.load_config(root)
-    permissions: dict[str, bool] = dict(config["workflow_triggers"])
-    line_keys = tuple(meta.WORKFLOW_TRIGGERS)
-    mapped_lines = set(EMOJI_TO_LINE.values())
-    unknown_lines = sorted(mapped_lines - set(line_keys))
-    if unknown_lines:
-        raise meta.ConfigError(f"gitmoji mapping references unknown workflow triggers: {', '.join(unknown_lines)}")
-    name = event_name or os.environ.get("GITHUB_EVENT_NAME", "push")
-    messages = ci_messages.collect_messages(root) if messages is None else messages
-    event_payload = _event_payload(event_path) if event is None else event
-    matched_lines, invalid_scopes = _collect_scope_matches(messages)
-    reasons: dict[str, str] = {}
-    decisions: dict[str, bool] = {key: False for key in line_keys}
-    evidence: dict[str, str | None] = {}
+def _apply_pr_shift_left(permissions: dict[str, bool], decisions: dict[str, bool], reasons: dict[str, str]) -> None:
+    for line in REQUIRED_LINES:
+        if permissions.get(line, False):
+            decisions[line] = True
+            reasons[line] = "PR shift-left (permission enabled)"
+        else:
+            reasons[line] = "skipped: workflow_triggers switch is false"
 
-    # PR shift-left: build/tests/security always run when the standing switch permits.
-    if name == "pull_request":
-        for line in ("build", "tests", "security_scan"):
-            if permissions.get(line, False):
-                decisions[line] = True
-                reasons[line] = "PR shift-left (permission enabled)"
-            else:
-                reasons[line] = "skipped: workflow_triggers switch is false"
 
+def _apply_emoji_lines(
+    name: str,
+    permissions: dict[str, bool],
+    matched_lines: dict[str, str],
+    decisions: dict[str, bool],
+    reasons: dict[str, str],
+    evidence: dict[str, str | None],
+) -> None:
     for token, line in EMOJI_TO_LINE.items():
         matched = matched_lines.get(line)
         evidence[line] = matched
@@ -155,20 +158,56 @@ def compute_decisions(
         elif not reasons.get(line):
             reasons[line] = f"skipped: no {token} emoji in commit/PR messages"
 
+
+def _apply_release_requirements(
+    permissions: dict[str, bool], decisions: dict[str, bool], reasons: dict[str, str]
+) -> None:
+    if not decisions.get("release"):
+        return
+    missing_required = [line for line in REQUIRED_LINES if not permissions.get(line, False)]
+    if missing_required:
+        decisions["release"] = False
+        reasons["release"] = f"blocked: required workflow_triggers are disabled ({', '.join(missing_required)})"
+        return
+    for line in REQUIRED_LINES:
+        if not decisions.get(line):
+            decisions[line] = True
+            reasons[line] = "required for release verification"
+    if permissions.get("docs", False) and not decisions.get("docs"):
+        decisions["docs"] = True
+        reasons["docs"] = "required for release verification"
+
+
+def compute_decisions(
+    root: Path = ROOT,
+    *,
+    messages: list[str] | None = None,
+    event_name: str | None = None,
+    event_path: str | None = None,
+    event: dict[str, object] | None = None,
+    package_name: str = "",
+    import_name: str = "",
+) -> dict[str, object]:
+    config = meta.load_config(root)
+    permissions: dict[str, bool] = dict(config["workflow_triggers"])
+    line_keys = tuple(meta.WORKFLOW_TRIGGERS)
+    unknown_lines = sorted(set(EMOJI_TO_LINE.values()) - set(line_keys))
+    if unknown_lines:
+        raise meta.ConfigError(f"gitmoji mapping references unknown workflow triggers: {', '.join(unknown_lines)}")
+    name = event_name or os.environ.get("GITHUB_EVENT_NAME", "push")
+    collected = ci_messages.collect_messages(root) if messages is None else messages
+    event_payload = _event_payload(event_path) if event is None else event
+    matched_lines, invalid_scopes = _collect_scope_matches(collected)
+    reasons: dict[str, str] = {}
+    decisions: dict[str, bool] = dict.fromkeys(line_keys, False)
+    evidence: dict[str, str | None] = {}
+
+    # PR shift-left: build/tests/security always run when the standing switch permits.
+    if name == "pull_request":
+        _apply_pr_shift_left(permissions, decisions, reasons)
+    _apply_emoji_lines(name, permissions, matched_lines, decisions, reasons, evidence)
     # A release intent always runs the required verification lines first.
-    if decisions.get("release"):
-        missing_required = [line for line in ("build", "tests", "security_scan") if not permissions.get(line, False)]
-        if missing_required:
-            decisions["release"] = False
-            reasons["release"] = f"blocked: required workflow_triggers are disabled ({', '.join(missing_required)})"
-        else:
-            for line in ("build", "tests", "security_scan"):
-                if not decisions.get(line):
-                    decisions[line] = True
-                    reasons[line] = "required for release verification"
-            if permissions.get("docs", False) and not decisions.get("docs"):
-                decisions["docs"] = True
-                reasons["docs"] = "required for release verification"
+    _apply_release_requirements(permissions, decisions, reasons)
 
     bootstrap, bootstrap_reason, bootstrap_evidence = _bootstrap_decision(
         config,
@@ -189,7 +228,7 @@ def compute_decisions(
         "package": config["project"]["name"],
         "version": config["project"]["version"],
         "permissions": permissions,
-        "messages": messages,
+        "messages": collected,
         "evidence": evidence,
         "decisions": decisions,
         "reasons": reasons,
@@ -201,7 +240,8 @@ def write_github_outputs(path: str, result: dict[str, object]) -> None:
     decisions = result["decisions"]
     if not isinstance(decisions, dict):
         raise TypeError("decision result has no decisions mapping")
-    with Path(path).open("a", encoding="utf-8") as handle:
+    target = path_guard.confine_github_file_path(path)
+    with target.open("a", encoding="utf-8") as handle:
         for key, value in decisions.items():
             handle.write(f"{key}={'true' if value else 'false'}\n")
 
@@ -231,6 +271,30 @@ def render_summary(result: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _render_saved(raw_path: str) -> int:
+    saved_path = path_guard.confine_repo_path(raw_path)
+    result = json.loads(saved_path.read_text(encoding="utf-8"))
+    print(render_summary(result))
+    return 0
+
+
+def _write_decisions_file(raw_path: str, result: dict[str, object]) -> None:
+    target = path_guard.confine_repo_path(raw_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _report(args: argparse.Namespace, result: dict[str, object]) -> None:
+    if args.output_file:
+        _write_decisions_file(args.output_file, result)
+    if args.github_output:
+        write_github_outputs(args.github_output, result)
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(render_summary(result))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(ROOT))
@@ -244,11 +308,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--summary", action="store_true")
     args = parser.parse_args(argv)
-    if args.render_from:
-        result = json.loads(Path(args.render_from).read_text(encoding="utf-8"))
-        print(render_summary(result))
-        return 0
     try:
+        if args.render_from:
+            return _render_saved(args.render_from)
         result = compute_decisions(
             Path(args.root),
             event_name=args.event_name or None,
@@ -256,19 +318,13 @@ def main(argv: list[str] | None = None) -> int:
             package_name=args.package_name,
             import_name=args.import_name,
         )
+        _report(args, result)
     except meta.ConfigError as exc:
         print(f"[triggers] error: {exc}", file=sys.stderr)
         return 2
-    if args.output_file:
-        target = Path(args.output_file)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    if args.github_output:
-        write_github_outputs(args.github_output, result)
-    if args.as_json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    else:
-        print(render_summary(result))
+    except path_guard.UnsafePathError as exc:
+        print(f"[triggers] error: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

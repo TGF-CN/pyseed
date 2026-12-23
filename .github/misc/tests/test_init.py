@@ -192,8 +192,10 @@ def test_init_is_idempotent_after_first_run(tmp_path: Path) -> None:
         ("pyseed", None),
     ],
 )
-def test_name_resolution_boundaries(name: str, expected: tuple[str, str] | None) -> None:
-    sys.path.insert(0, str(MISC))
+def test_name_resolution_boundaries(
+    name: str, expected: tuple[str, str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(MISC))
     import init
 
     if expected is None:

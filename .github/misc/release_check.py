@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import path_guard
+
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10
@@ -21,10 +23,12 @@ RELEASE_SUBJECT = re.compile(
 
 
 def _git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+    safe_root = path_guard.confine_repo_path(root)
+    return subprocess.run(["git", "-C", str(safe_root), *args], capture_output=True, text=True, check=False)
 
 
 def verify_head(root: Path) -> int:
+    root = path_guard.confine_repo_path(root)
     subject = _git(root, ["log", "-1", "--format=%s"]).stdout.strip()
     match = RELEASE_SUBJECT.match(subject)
     if not match:
@@ -65,7 +69,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-head", action="store_true", required=True)
     parser.add_argument("--root", default=str(ROOT))
     args = parser.parse_args(argv)
-    return verify_head(Path(args.root))
+    try:
+        return verify_head(Path(args.root))
+    except path_guard.UnsafePathError as exc:
+        print(f"[release_check] error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
