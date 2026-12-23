@@ -24,6 +24,7 @@ jobs:
           python -m pip install --only-binary :all: --require-hashes -r .github/misc/requirements/dev.txt
           python -m pip install --only-binary :all: --no-deps -e .
           python .github/misc/install_gitleaks.py --outdir build/tools
+          python .github/misc/install_actionlint.py --outdir build/tools
       - name: Required quality gates (ruff is mandatory)
         run: |
           python .github/misc/gates.py config

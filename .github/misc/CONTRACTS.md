@@ -80,7 +80,11 @@ Dev dependencies are `[project.optional-dependencies].dev`; CI runs the same
 lock detection, and CI/container installs use the hash-locked exports under
 `.github/misc/requirements/{build,dev,test,docs}.txt` with
 `pip install --only-binary :all: --require-hashes -r`. Regenerate them with `uv export`
-from the local (gitignored) `uv.lock` after changing dependencies. When `gui.web = true`,
+from the local (gitignored) `uv.lock` after changing dependencies. Every locked
+requirement must publish a wheel; sdist-only tools (for example `actionlint`, whose
+`actionlint-py` package never ships wheels) are installed as checksum-pinned binaries by
+`.github/misc/install_gitleaks.py` and `.github/misc/install_actionlint.py` instead of
+being declared as pip dependencies. When `gui.web = true`,
 the container build additionally reads the project-owned
 `.github/project/requirements-web.txt` hash-locked requirements file (generated from the
 `web` extra); web packaging fails with setup error `2` when it is missing.

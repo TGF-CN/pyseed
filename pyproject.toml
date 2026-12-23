@@ -46,7 +46,6 @@ build = [
   "twine>=6.0",
 ]
 dev = [
-  "actionlint-py==1.7.12.25",
   "build>=1.2",
   "mypy>=1.14",
   "pip-audit==2.10.1",
